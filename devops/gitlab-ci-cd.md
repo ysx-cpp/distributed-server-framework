@@ -44,7 +44,7 @@ GitLab CI 配置文件：仓库根目录 `.gitlab-ci.yml`。
 
 | Stage | Job | 触发 | 核心动作 |
 |-------|-----|------|---------|
-| build | build | branch / tag | builder 镜像编译 Release → `cmake --install --prefix release` → 校验 8 个可执行文件 → artifacts 归档 |
+| build | build | branch / tag | builder 镜像编译 Release → `cmake --install --prefix release` → 校验 10 个可执行文件 → artifacts 归档 |
 | test | unit-test | branch / tag | `needs: build` → builder 容器内 `ctest --output-on-failure` |
 | test | lint-test | branch / tag | Alpine grep 扫描 `src/` 下 TODO/FIXME/HACK |
 | image | docker-image | branch / tag | `needs: build+unit-test+lint-test` → build runtime 镜像 → push GitLab Registry → 主分支自动打 `:latest` |
@@ -60,7 +60,7 @@ GitLab CI 配置文件：仓库根目录 `.gitlab-ci.yml`。
 
 1. 从 `docker/builder/Dockerfile` 构建 builder 镜像（预装 C++17 / Boost / Protobuf / glog / redis-plus-plus / mysql-connector-cpp）
 2. `docker run` builder 容器内执行 CMake Release 编译：`cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -- -j$(nproc) && cmake --install build --prefix release`
-3. 校验 8 个可执行文件：`test -x release/bin/{router,global,gateway,login,logic,dbagent,scenes,battle}`
+3. 校验 10 个可执行文件：`test -x release/bin/{router,global,gateway,login,logic,dbagent,scenes,battle,clustermanager,payment}`
 4. artifacts 归档 `release/` + `build/bin/` + `build/CTestTestfile.cmake`（保留 1 周，供下游 test/image stage 使用）
 
 ---
@@ -108,7 +108,7 @@ Alpine grep 扫描 `src/**/*.{cpp,h}` 下 TODO/FIXME/HACK 标记，仅告警不�
 cd "$DEPLOY_PATH"
 echo "$CI_REGISTRY_PASSWORD" | docker login "$CI_REGISTRY" -u "$CI_REGISTRY_USER" --password-stdin
 
-export DGSF_IMAGE="$IMAGE_TAG"
+export NIMBUS_IMAGE="$IMAGE_TAG"
 docker pull "$IMAGE_TAG"
 sh docker/docker-compose-prod-down.sh || true
 sh docker/docker-compose-prod-up.sh
@@ -163,7 +163,7 @@ sh docker/docker-compose-prod-up.sh
 - 基于精简运行时镜像（Ubuntu / distroless）
 - 仅拷贝 `cmake --install --prefix release` 产物（bin + lib + config）
 - **不再包含编译器或源码**，生产安全且镜像小
-- 所有 Compose 文件（开发和生产）引用此 runtime 镜像：`${DGSF_IMAGE:-$CI_REGISTRY_IMAGE:latest}`
+- 所有 Compose 文件（开发和生产）引用此 runtime 镜像：`${NIMBUS_IMAGE:-$CI_REGISTRY_IMAGE:latest}`
 
 ---
 

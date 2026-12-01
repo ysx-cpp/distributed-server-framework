@@ -25,11 +25,11 @@ k8s/
 │   ├── mysql-cluster/              # 独立 MySQL Cluster
 │   ├── clustermanager/             # CM 控制面 ×2（clustermanager-1 / -2）
 │   ├── etcd/                       # etcd StatefulSet ×3（etcd 发现后端）
-│   ├── global/                     # Global ×1（region 3，含 Router 进程）
-│   ├── login/                      # Login ×1（region 1，含 Router 进程）
-│   ├── server/                     # Server ×1（region 2，含 Router 进程）
-│   ├── battle/                     # Battle ×1（region 4，含 Router 进程）
-│   ├── payment/                    # Payment ×1（region 6，含 Router 进程）
+│   ├── global/                     # Global ×1（domain 3，含 Router 进程）
+│   ├── login/                      # Login ×1（domain 1，含 Router 进程）
+│   ├── server/                     # Server ×1（domain 2，含 Router 进程）
+│   ├── battle/                     # Battle ×1（domain 4，含 Router 进程）
+│   ├── payment/                    # Payment ×1（domain 6，含 Router 进程）
 │   └── haproxy/                    # HAProxy 统一入口（NodePort 30050-30052）
 ├── addons/
 │   └── dashboard.yaml              # 可选：k3s dashboard
@@ -58,9 +58,9 @@ k8s/
 | MYSQL_HOST / MYSQL_PORT | `mysql-master` / `3306` | 独立 MySQL |
 | MYSQL_USER / MYSQL_PASSWORD / MYSQL_DATABASE / MYSQL_ROOT_PASSWORD | `nimbus_*` | MySQL 账号与库 |
 
-### 1.3 单容器 = 单 region 模型
+### 1.3 单容器 = 单 domain 模型
 
-每个业务 Pod 通过 `start_<svc>.sh` 在**同一进程组**内先拉起本 region 的 Router，再拉起业务进程；Router 创建按 region 命名的 SHM 路由表，业务进程通过 SHM 读取路由。Pod 内 `/dev/shm` 挂载 `emptyDir { medium: Memory }` 提供共享内存。**没有独立的 router / overlays 资源**——Router 是各业务 Pod 内进程，overlay 已并入 base（k3s 即生产模拟）。
+每个业务 Pod 通过 `start_<svc>.sh` 在**同一进程组**内先拉起本 domain 的 Router，再拉起业务进程；Router 创建按 domain 命名的 SHM 路由表，业务进程通过 SHM 读取路由。Pod 内 `/dev/shm` 挂载 `emptyDir { medium: Memory }` 提供共享内存。**没有独立的 router / overlays 资源**——Router 是各业务 Pod 内进程，overlay 已并入 base（k3s 即生产模拟）。
 
 ---
 
@@ -97,7 +97,7 @@ SKIP_IMAGE=1 ./k8s/scripts/deploy.sh     # 只 apply，不动镜像
 NAMESPACE=nimbus ./k8s/scripts/deploy.sh # 覆盖命名空间
 ```
 
-`deploy.sh` 职责边界：**只部署，不构建**。构建/打包/推送由 `scripts/local_ci.sh` 完成，两者唯一交接物是不可变镜像坐标 `k8s/base/image-tag.env`（`IMAGE_REF`）。流程：`gen_release_config.sh` 生成 `release/config` → `kubectl apply -k k8s/base` → 校验镜像已推送后把 7 个业务 Deployment（`clustermanager-1` `clustermanager-2` `login` `global` `server` `battle` `payment`）切到该 tag → 逐个 `rollout status` 等待完成。
+`deploy.sh` 职责边界：**只部署，不构建**。构建/打包/推送由 `scripts/local_ci.sh` 完成，两者唯一交接物是不可变镜像坐标 `k8s/base/image-tag.env`（`IMAGE_REF`）。流程：`gen_release_config.sh` 生成 `release/config` → `kubectl apply -k k8s/base` → 校验镜像已推送后把 7 个业务 Deployment（`clustermanager-1` `clustermanager-2` `login` `global` `server` `battle` `payment`）切到该 tag（7 是 Deployment 数量，与 Release 的 10 个二进制一一对应：部分 Deployment 在同一进程组内拉起 Router 与 DBAgent） → 逐个 `rollout status` 等待完成。
 
 ### 2.4 销毁
 
@@ -128,7 +128,7 @@ bash k8s-destroy.sh
 
 ### 3.2 battle.yaml / global.yaml / login.yaml / payment.yaml
 
-结构对称：各自独立 Deployment + Service，均含 Router 端口与本 region 业务端口，`/dev/shm` 提供 SHM。Battle/Payment 额外挂 `core-dumps`：
+结构对称：各自独立 Deployment + Service，均含 Router 端口与本 domain 业务端口，`/dev/shm` 提供 SHM。Battle/Payment 额外挂 `core-dumps`：
 
 | 资源 | command | Service 端口 |
 |------|---------|------|
@@ -178,7 +178,7 @@ NodePort `30061` → payment `16001`，`externalTrafficPolicy: Local`，与 Comp
 ## 5. 生产化建议
 
 - 业务进程的 Redis / MySQL / Router 地址均来自拓扑配置而非 ConfigMap，生产只需按拓扑下发正确的 `release/config/*/*.pbtxt`。
-- 各业务 Pod `/dev/shm` 为 `emptyDir (Memory)`，容量即 Pod 内存上限内的一部分；SHM 路由表为按 region 命名段，Pod 独享，无需 `hostIPC`。
+- 各业务 Pod `/dev/shm` 为 `emptyDir (Memory)`，容量即 Pod 内存上限内的一部分；SHM 路由表为按 domain 命名段，Pod 独享，无需 `hostIPC`。
 - Router 是各业务 Pod 内进程，无独立 Pod；跨 Pod 调用统一走 Service DNS 短名（HAProxy 后端即为此）。
 - 对外仅 `haproxy`（30050-30052）与 `payment-public`（30061）需要暴露；其余 Service 仅集群内部访问。
 - 单节点 k3s 即本地生产模拟，无需 dev/prod 两套 overlay；需要独立集群时直接复用 `k8s/base`。

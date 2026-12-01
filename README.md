@@ -6,12 +6,14 @@
 
 ## 架构设计概述
 
+**能力定位**：`ipc::framework` 提供本机共享内存数据面，`common` 提供节点运行时与应用通信层。两者均为本项目自研子集，不引入外部中间件运行时，也不宣称完整实现或端到端免复制。详细能力边界与差距见 [架构设计 §4.8](architecture/architecture_design.md#48-能力边界与实现范围)。
+
 ### 服务节点
 
 | 节点 | 目录 | 主要职责 |
 |------|------|----------|
 | ClusterManager | `src/clustermanager/` | **控制面（CM 模式）**：服务注册、连接心跳、Redis 路由表持久化、观察者通知 Router 更新 SHM 路由表；`discovery.mode=etcd` 时被跳过，发现由 etcd 承担 |
-| Router | `src/router/` | **转发面 + SHM 路由表维护**：按 `discovery.mode` 双模式——etcd（EtcdRouteInformer 监听 etcd → RouteReconciler 拓扑×在线实例展开 → 写 SHM）或 CM（RouterObserver 收 CM 通知）；跨 Region TCP 转发，同 Region SHM 兜底；本容器业务进程只读该 SHM 路由表 |
+| Router | `src/router/` | **转发面 + SHM 路由表维护**：按 `discovery.mode` 双模式——etcd（EtcdRouteInformer 监听 etcd → RouteReconciler 拓扑×在线实例展开 → 写 SHM）或 CM（RouterObserver 收 CM 通知）；跨 Domain TCP 转发，同 Domain SHM 兜底；本容器业务进程只读该 SHM 路由表 |
 | Gateway | `src/gateway/` | 玩家 TCP / WebSocket 长连接、心跳检测、uid↔session 连接映射、CS 下行消息拦截器 |
 | Login | `src/login/` | HTTP 注册/登录、OAuth 2.0 认证（Google/Facebook/Apple）、会话与 token 创建 |
 | Logic | `src/logic/` | 会话验证、玩家在线数据管理、核心业务逻辑、GM 命令、OnBefore 中打开用户共享内存 |
@@ -23,26 +25,26 @@
 
 ### 通信与数据流
 
-客户端登录后通过 `Gateway` 建立 TCP 或 WebSocket 长连接，业务消息经 **CompositeTransport** 决策后走 LocalTransport（同 region，iceoryx2 共享内存 Service 直连目标进程）或 RemoteTransport（跨 region，TCP → Router 转发）。各服务启动时从本地配置（`localconf.pbtxt`）加载本机信息与 `topology.pbtxt` 全集群拓扑（ConfigManage 合并），并依据 `discovery.mode` 完成服务注册：`etcd` 模式经 `EtcdRegistrar`（lease 自注册）上报在线实例，Router 经 `EtcdRouteInformer` 维护 SHM 路由表；`cm` 模式经 CM 注册并通知 Router。`Logic` 负责会话与业务处理，需要持久化时通过 `DBAgent` 访问 MySQL，并通过 Redis 缓存会话、账号索引。`Global` 作为全局协调层处理匹配、排行榜与全服广播，`Battle` 作为战斗引擎实例执行具体战斗逻辑，`Payment` 负责订单支付与发货触发。
+客户端登录后通过 `Gateway` 建立 TCP 或 WebSocket 长连接，业务消息统一经 **`FrameworkTransport`**（`ITransport` 的唯一实现）收发：`TransportSelector` 按 `DomainId == domain_id` 决策，同域经自研 `ipc::framework` 的 `ShmTransport` 直投 `svc_<server_id>`；跨域时业务进程仍 SHM 投本机 Router，Router 经 framework `TcpTransport` 转发到目标 domain Router 后再本地投递。广播走 `bcast_<domain_id>_<server_type>` Pub-Sub，限本 domain。各服务启动时从本地配置（`localconf.pbtxt`）加载本机信息与 `topology.pbtxt` 全集群拓扑（ConfigManage 合并），并依据 `discovery.mode` 完成服务注册：`etcd` 模式经 `EtcdRegistrar`（lease 自注册）上报在线实例，Router 经 `EtcdRouteInformer` 维护 SHM 路由表；`cm` 模式经 CM 注册并通知 Router。`Logic` 负责会话与业务处理，需要持久化时通过 `DBAgent` 访问 MySQL，并通过 Redis 缓存会话、账号索引。`Global` 作为全局协调层处理匹配、排行榜与全服广播，`Battle` 作为战斗引擎实例执行具体战斗逻辑，`Payment` 负责订单支付与发货触发。
 
 Logic / Scenes / Battle 预留跨语言 gRPC 接口（Python / Go 活动服接入）。
 
 典型链路：
 
 ```text
-Client -> HAProxy -> Gateway/Login/Payment -> Transport(Local/Remote) -> Logic/Scenes/Global/Battle -> DBAgent -> MySQL/Redis
-                                      ↑ Router 转发面（跨 Region TCP；同 Region SHM）
+Client -> HAProxy -> Gateway/Login/Payment -> FrameworkTransport -> Logic/Scenes/Global/Battle -> DBAgent -> MySQL/Redis
+                                      ↑ Router 转发面（跨 Domain framework TCP；同 Domain framework SHM）
 ```
 
 ### 启动模型
 
-所有业务节点（Gateway / Login / Logic / Scenes / Global / DBAgent / Battle / Payment）共享同一启动骨架：加载本地配置（`localconf.pbtxt` + `topology.pbtxt`）→ 初始化日志 + Redis → `InitCMTransport()` 完成服务注册（`discovery.mode=etcd` 时经 `EtcdRegistrar` 自注册；`cm` 时连 CM 发注册包）→ 打开本机 Router 维护的 SHM 路由表 → 构造 Service（继承 INode，内部创建 CompositeTransport + MessageHandler）→ 启动 Boost.Asio 事件循环。
+所有业务节点（Gateway / Login / Logic / Scenes / Global / DBAgent / Battle / Payment）共享同一启动骨架：加载本地配置（`localconf.pbtxt` + `topology.pbtxt`）→ 初始化日志 + Redis → `InitCMTransport()` 完成服务注册（`discovery.mode=etcd` 时经 `EtcdRegistrar` 自注册；`cm` 时连 CM 发注册包）→ 打开本机 Router 维护的 SHM 路由表 → 构造 Service（继承 INode，内部通过 `MakeFrameworkTransport` 创建 `FrameworkTransport` + `MessageHandler`）→ 启动 Boost.Asio 事件循环。
 
-**Router（每 Region ×1，region=0 除外）** 是转发面 + 路由表维护节点，不参与服务注册/心跳（由 etcd 或 CM 承担）：按 `discovery.mode` 从 etcd 或 CM 获取实例集合，用 `RouteReconciler` 将「静态拓扑 × 在线实例」展开为路由条目写入本机 SHM 路由表，本容器业务进程只读。
+**Router（每 Domain ×2，domain=0 除外）** 是转发面 + 路由表维护节点，不参与服务注册/心跳（由 etcd 或 CM 承担）：按 `discovery.mode` 从 etcd 或 CM 获取实例集合，用 `RouteReconciler` 将「静态拓扑 × 在线实例」展开为路由条目写入本机 SHM 路由表，本容器业务进程只读。
 
 ### 核心能力
 
-- **CompositeTransport + INode 中介者**：业务层通过统一接口与底层通信完全解耦，同 region 走 SHM 直连（LocalTransport），跨 region 走 TCP → Router（RemoteTransport），由 Region 策略在运行时透明路由
+- **FrameworkTransport + INode 中介者**：业务层通过统一 `ITransport` 接口与底层通信解耦；`TransportSelector` 按 Domain 选路，同域 SHM 直投 `svc_<server_id>`，跨域 SHM 投本机 Router 后由 Router 经 framework TCP 转发到目标 domain；业务 Handler 与 RPC pending 回调在同一业务 io 上串行执行，纯解码可在其他线程完成但不得触碰业务状态
 - **etcd 服务发现（双模式门控）**：`discovery.mode=etcd` 时业务实例 `EtcdRegistrar` lease 自注册、Router `EtcdRouteInformer` 增量 reconcile 写 SHM；`cm` 模式走 CM + Redis + RouterObserver 观察者通知（默认兼容路径）
 - **MessageHandler 6 步流水线**：pkg 空检查 → request_id 回包匹配 → cmd 查表 → Protobuf 反序列化 → OnBefore 钩子 → 业务 handler → OnAfter 钩子
 - **战斗引擎**：BattleEngine / BattleInstance / BattleRule / SettleManager / StatsManager 完整战斗生命周期
@@ -62,7 +64,7 @@ Client -> HAProxy -> Gateway/Login/Payment -> Transport(Local/Remote) -> Logic/S
 | 异步 IO | Boost.Asio |
 | 消息协议 | Protobuf |
 | 跨语言 RPC | gRPC（Logic / Scenes / Battle / Global 预留跨语言接口） |
-| 进程间通信 | iceoryx2 共享内存 IPC（Publish-Subscribe / Request-Response） |
+| 进程间通信 | 自研 `ipc::framework`：Push-Pull SHM（`svc_<server_id>`）+ Pub-Sub 广播（`bcast_<domain_id>_<type>`）+ 跨域 framework `TcpTransport` |
 | 服务发现 | etcd（EtcdClient + EtcdRegistrar + EtcdRouteInformer，`discovery.mode=etcd`）/ ClusterManager（`cm` 模式）双实现 |
 | 配置 | 本地 `localconf.pbtxt` + 全集群 `topology.pbtxt`（ConfigManage 合并） |
 | 缓存 | Redis / redis-plus-plus |
@@ -127,7 +129,7 @@ sh docker-compose-prod-down.sh
 
 | 文档 | 重点 |
 |------|------|
-| [architecture/architecture_design.md](architecture/architecture_design.md) | 服务节点职责、通信与发现、生命周期、部署模型、节点模型、生命周期、通信契约和 iceoryx2 数据面 |
+| [architecture/architecture_design.md](architecture/architecture_design.md) | 服务节点职责、通信与发现、生命周期、部署模型、节点模型、通信契约，以及 `ipc::framework` 数据面与自研节点运行时的设计边界 |
 
 ### 部署运维
 

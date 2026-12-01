@@ -1,6 +1,6 @@
 # Ubuntu 环境一次性安装
 
-本章覆盖 DGSF 开发/生产环境在 Ubuntu 22.04 上的前置依赖安装与内核参数配置，一次性完成即可。
+本章覆盖 NimbusCluster 开发/生产环境在 Ubuntu 22.04 上的前置依赖安装与内核参数配置，一次性完成即可。
 
 ---
 
@@ -43,7 +43,7 @@ sudo usermod -aG docker $USER
 
 ## 2. 共享内存（SHM）配置
 
-DGSF 的同 Region 进程间通信基于 **SHM 消息队列**（`/dev/shm/dgsf/{server_id}_{role}`），对共享内存容量有较高要求。
+NimbusCluster 的同域进程间通信基于自研 `ipc::framework` 的 **SHM 队列与 Pub-Sub 段**（段名形如 `fw_d<domain_id>_<service>`、`d<domain_id>_<service>`，路由表为 `nimbus_route_table_d<domain_id>`），对共享内存容量有较高要求。
 
 ### 2.1 调整 /dev/shm 大小
 
@@ -55,7 +55,7 @@ services:
     shm_size: "512m"
 ```
 
-生产环境建议 **512MB ~ 2GB**，视同 Region 内服务实例数量与消息吞吐量调整。
+生产环境建议 **512MB ~ 2GB**，视同 Domain 内服务实例数量与消息吞吐量调整。
 
 ### 2.2 宿主机 SHM 上限
 

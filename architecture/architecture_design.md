@@ -1,6 +1,6 @@
 # 分布式游戏服务器集群 —— 架构设计
 
-本文档定义 NimbusCluster 分布式游戏服务器集群的目标架构、节点职责、通信机制、生命周期、服务发现、数据存储、部署和兼容性约束。核心设计由 **节点生命周期 + 显式通信语义 + iceoryx2 本机零拷贝数据面 + Router 跨 Region 转发面** 组成。
+本文档定义 NimbusCluster 分布式游戏服务器集群的目标架构、节点职责、通信机制、生命周期、服务发现、数据存储、部署和兼容性约束。核心设计由 **节点生命周期 + 显式通信语义 + 自研 `ipc::framework` 本机共享内存数据面 + Router 跨 DomainId 转发面** 组成。
 
 ## 目录
 
@@ -21,11 +21,13 @@
 
 ### 1.1 项目定位
 
-NimbusCluster 是一个 **进程化微服务** 的 C++17 游戏服务器集群。框架将典型 MOBA / MMORPG 所需的能力拆分为 **10 种服务节点类型**，通过 `server_id` 高 16 位（Region）区分物理容器，同 Region 使用 iceoryx2 发布/订阅或请求/响应服务实现共享内存 IPC，跨 Region 由 LocalTransport 自动投递到本机 Router，经 Router TCP 转发到目标 Region。
+NimbusCluster 是一个 **进程化微服务** 的 C++17 游戏服务器集群。框架将典型 MOBA / MMORPG 所需的能力拆分为 **10 种服务节点类型**，通过 `server_id` 高 16 位（DomainId）区分物理容器。同域（`DomainId == domain_id`）经自研 `ipc::framework` 的 Push-Pull SHM 直投 `svc_<server_id>`，广播走 Pub-Sub `bcast_<domain_id>_<server_type>`；跨域时业务进程仍以 SHM 投递本机 Router，Router 经 framework `TcpTransport` 转发到目标 DomainId Router 后本地投递。
 
-**路由表分发**采用双模式服务发现 → Router SHM 架构。`discovery.mode=etcd` 时：业务实例经 `EtcdRegistrar` lease 自注册，Router 由 `EtcdRouteInformer` 同步（GetPrefix 全量快照 → Watch 事件）+ `RouteReconciler` 展开路由，经奇偶协议写本机 SHM 路由表。`discovery.mode=cm`/空时：CM（ClusterManager）将注册信息写入 Redis（HSET + INCR 全局版本号），经观察者模式 TCP 通知各 Region Router（RouterObserver），Router 同样以奇偶协议更新 SHM。两种模式下消费者均通过 atomic 版本号乐观锁读取 SHM 路由表。
+**路由表分发**采用双模式服务发现 → Router SHM 架构。`discovery.mode=etcd` 时：业务实例经 `EtcdRegistrar` lease 自注册，Router 由 `EtcdRouteInformer` 同步（GetPrefix 全量快照 → Watch 事件）+ `RouteReconciler` 展开路由，经奇偶协议写本机 SHM 路由表。`discovery.mode=cm`/空时：CM（ClusterManager）将注册信息写入 Redis（HSET + INCR 全局版本号），经观察者模式 TCP 通知各 DomainId Router（RouterObserver），Router 同样以奇偶协议更新 SHM。两种模式下消费者均通过 atomic 版本号乐观锁读取 SHM 路由表。
 
-业务层通过 **INode 中介者 + CompositeTransport + MessageHandler** 三件套与底层通信完全解耦，业务服务开发者只需注册 cmd 处理器，无需关心底层走 SHM 还是 TCP。
+业务层通过 **INode 中介者 + FrameworkTransport + MessageHandler** 三件套与底层通信完全解耦，业务服务开发者只需注册 cmd 处理器，无需关心底层走 SHM 还是 TCP。
+
+**能力定位**：`ipc::framework` 提供本机 SHM 数据面（端点、段、缓冲区句柄、背压、链路质量段头），`common` 提供节点运行时与应用通信层（节点上下文、事件循环、阶段式启停、链路契约）。两者均为本项目自研实现，不引入外部中间件运行时；控制面由 etcd / CM 承担。能力边界与差距见 4.8。
 
 ### 1.2 主要技术约束
 
@@ -34,25 +36,28 @@ NimbusCluster 是一个 **进程化微服务** 的 C++17 游戏服务器集群�
 | C++17 单体仓库 | 所有服务共用一份 CMake 顶层，减少构建复杂度 |
 | Boost.Asio 单线程 io_context | 每个服务实例 1 个 io_context，多实例并行，避免共享状态 |
 | Protobuf + gRPC | 统一消息编码；gRPC 仅用于跨语言接口预留，内部 RPC 走 SHM/TCP |
-| iceoryx2 Service 命名 | `nimbus/<env>/<region>/<service>/<pattern>/<schema>`，按消息契约创建本机端点 |
+| framework 服务命名 | 点对点 `svc_<server_id>`、广播 `bcast_<domain_id>_<server_type>`；SHM 段名 `fw_d<domain_id>_<service>` / `d<domain_id>_<service>` |
 | Redis + MySQL | Redis 做热数据/排行榜/路由表存储，MySQL 做持久化存储 |
-| 10 种服务节点固定集 | Router / Gateway / Login / DBAgent / Logic / Scenes / Global / Battle / ClusterManager / Payment，由 `protocol::ServerType` 枚举统一管理（`PAYMENT = 10`，`clustermanager` 配置字段号 10 对应 `type: 9`） |
-| ServerID 编码规则 | `uint32_t server_id = ((region << 16) & 0xFFFF0000) \| ((type << 8) & 0x0000FF00) \| (index & 0x000000FF)`；例：Region 2 + Logic(5) + index 0 = 0x00020500 |
+| 10 种服务节点当前定义集 | Router / Gateway / Login / DBAgent / Logic / Scenes / Global / Battle / ClusterManager / Payment，由 `protocol::ServerType` 枚举统一管理（`PAYMENT = 10`，`clustermanager` 配置字段号 10 对应 `type: 9`）。**新增类型不是硬约束**：需同步更新 proto 枚举、路由契约（`ResolveDstByType` 分支）、SHM 池预算与新节点的构建 / 部署清单 |
+| ServerID 编码规则 | `uint32_t server_id = ((domain_id << 16) & 0xFFFF0000) \| ((type << 8) & 0x0000FF00) \| (instance_id & 0x000000FF)`；例：DomainId 2 + Logic(5) + instance_id 0 = 0x00020500 |
+
+`instance_id` 是 **DomainId 内、服务类型内** 的实例编号，不同服务类型可复用同一 instance_id（例如 `domain_id=2` 下 Logic 0 与 Gateway 0 并存）。当前每类实例数为 1~2，8 位空间上限 255。扩容路径：先在同 domain_id 内增加 instance_id（不改 proto），超过 255 时需扩展 ServerID 编码（例如压缩 type 位宽或引入 slot 字段），并同步更新 `RouteLookupOwner` / `SelectLeader` 的解码逻辑。新增服务类型或跨域部署需在 4.6 的池预算算例中重新核算 ring 数。
 
 ### 1.3 通信架构概览
 
 | 场景 | 协议/通道 | 说明 |
 |------|-----------|------|
 | 客户端 → Gateway | TCP / WebSocket | HAProxy 前置 TCP 负载均衡；Login 走 HTTP 重定向登录 |
-| 服务 → 服务（同 region） | **iceoryx2**（本机共享内存 Publish-Subscribe / Request-Response） | LocalTransport 通过 iceoryx2 Service 直达目标进程，不经应用层中转 |
-| 服务 → 服务（跨 region） | **LocalTransport → 本机 Router SHM → TCP → 目标 region Router → SHM** | 业务无感自动路由：LocalTransport::DoSend 检测 dst_region != my_region 时自动投本机 Router |
-| Gateway → Logic → DBAgent | SHM（同 Region） | 典型热路径，走 LocalTransport（同 Region iceoryx2） |
-| 服务实例注册 | **etcd（EtcdRegistrar lease 自注册）或 CM（TCP RouterRegister）** | `discovery.mode=etcd` 时实例经 lease 保活上报，宕机自动摘除；`cm` 时经 CM 注册 |
-| 路由表分发 | **etcd 模式：Router 的 EtcdRouteInformer 监听 etcd → RouteReconciler（拓扑×在线实例）→ SHM 奇偶协议写入；cm 模式：CM（Redis HSET+INCR）→ 观察者 TCP 通知 → Router → SHM** | 两种模式都写同一张本机 SHM 路由表；消费者通过 `RouteLookupByType`/`RouteLookupLeader` 乐观锁读取 |
-| Login → DBAgent | SHM（同 Region）或 TCP（跨 Region） | OAuth 三提供商账号校验 |
-| Global → Battle | LocalTransport（跨 Region 经 Router） | 战斗匹配分配、结算通知 |
+| 服务 → 服务（同域） | **`FrameworkTransport` → framework `ShmTransport`**（Push-Pull，`svc_<server_id>`） | `TransportSelector` 判定 `route.domain_id == effective_domain_id_` 后直投目标进程 SHM ring，不经应用层中转 |
+| 服务 → 服务（跨域） | **SHM 投本机 Router → framework `TcpTransport` → 目标 domain_id Router → SHM** | `FrameworkTransport::DoSend` 将投递目标换为 `RouteLookupLocalRouter()`，内层 `Package.dst` 保持最终目标，业务无感 |
+| 广播 | `BroadcastPublisher` Pub-Sub（`bcast_<domain_id>_<server_type>`） | 限本 domain_id；无订阅者返回成功并丢弃；不做跨域广播 |
+| Gateway → Logic → DBAgent | SHM（同 DomainId） | 典型热路径，经 framework SHM 直投 |
+| 服务实例注册 | **`FrameworkCMTransport`（framework `TcpTransport` → `RouterRegister`）或 etcd（`EtcdRegistrar` lease 自注册）** | `discovery.mode=etcd` 时实例经 lease 保活上报，宕机自动摘除；`cm` 时经 CM 注册，ACK 指数退避重试 |
+| 路由表分发 | **etcd 模式：Router 的 `EtcdRouteInformer` 监听 etcd → `RouteReconciler`（拓扑×在线实例）→ SHM 奇偶协议写入；cm 模式：CM（Redis HSET+INCR）→ 观察者 TCP 通知 → Router → SHM** | 两种模式都写同一张本机 SHM 路由表；消费者通过 `RouteLookupByType` / `RouteLookupLeader` 乐观锁读取 |
+| Login → DBAgent | SHM（同 DomainId）或经 Router TCP（跨 DomainId） | OAuth 三提供商账号校验 |
+| Global → Battle | `FrameworkTransport`（跨 DomainId 经本机 Router） | 战斗匹配分配、结算通知 |
 | 客户端 → Payment | HTTP（商家回调 + 查询） | 支持 Google Play / Paddle / XorPay / Mock 渠道通知 |
-| Logic → Payment | SHM 或 TCP（跨 Region 经 Router） | 创建订单、查询状态、通知发货 |
+| Logic → Payment | SHM 或经 Router TCP（跨 DomainId） | 创建订单、查询状态、通知发货 |
 
 ---
 
@@ -66,7 +71,7 @@ graph TD
         C[Game Client]
     end
 
-    subgraph "Region 2（server 容器）"
+    subgraph "DomainId 2（server 容器）"
         RA[Router-2 转发面]
         GWA[Gateway 0/1]
         LOGA[Logic 0/1]
@@ -78,7 +83,7 @@ graph TD
         RA -. "SHM RouteTable" .-> DBA1
     end
 
-    subgraph "Region 4（battle 容器）"
+    subgraph "DomainId 4（battle 容器）"
         RB[Router-4 转发面]
         BATB[Battle 0/1]
         DBA2[DBAgent 0/1]
@@ -86,7 +91,7 @@ graph TD
         RB -. "SHM RouteTable" .-> DBA2
     end
 
-    subgraph "Region 6（payment 容器）"
+    subgraph "DomainId 6（payment 容器）"
         RP[Router-6 转发面]
         PAY[Payment 0/1]
         DBA6[DBAgent]
@@ -94,7 +99,7 @@ graph TD
         RP -. "SHM RouteTable" .-> DBA6
     end
 
-    subgraph "控制面（region=0 + 发现后端）"
+    subgraph "控制面（domain_id=0 + 发现后端）"
         CM1[ClusterManager ×4]
         ETCD[(etcd ×3)]
         REDIS[Redis]
@@ -116,10 +121,10 @@ graph TD
     HAPROXY --> LG
     HAPROXY --> GWA
 
-    GWA ==>|"SHM 同 Region"| LOGA
+    GWA ==>|"SHM 同 DomainId"| LOGA
     LOGA ==>|"SHM"| SCA
     LOGA ==>|"SHM"| DBA1
-    GWA -- "跨 Region TCP" --> RA
+    GWA -- "跨 DomainId TCP" --> RA
     RA -- "TCP" --> RB
     RB -- "TCP" --> RP
     ETCD -. "EtcdRouteInformer" .-> RA
@@ -140,7 +145,7 @@ graph TD
 | # | 服务类型 | Proto 枚举 | 目录 | 二进制 | 部署 | 核心职责 |
 |---|---------|-----------|------|--------|------|---------|
 | 0 | **ClusterManager** | `CLUSTER_MANAGER = 9` | `clustermanager` | 独立进程 ×4 | CM 容器 | **控制面（CM 模式）**：服务注册、心跳检测、Redis 路由表持久化（HSET+INCR version）、观察者通知（TCP 推送 RouteTableChange）；`discovery.mode=etcd` 时被跳过，发现由 etcd 承担；直接继承 TcpServer，不使用 ITransport 抽象 |
-| 1 | **Router** | `ROUTER = 1` | `router` | 每 Region ×1（region=0 除外） | 各业务容器 | **转发面 + SHM 路由表维护**：按 `discovery.mode` 从 etcd（EtcdRouteInformer）或 CM（RouterObserver 观察者通知）获取实例 → RouteReconciler（拓扑×在线实例）→ SHM 奇偶协议写路由表；跨 Region TCP 转发；本容器业务进程只读该 SHM；唯一使用 CompositeTransport 的既有服务（业务经 ITransport 中介） |
+| 1 | **Router** | `ROUTER = 1` | `router` | 每 DomainId ×2（domain_id=0 除外） | 各业务容器 | **转发面 + SHM 路由表维护**：按 `discovery.mode` 从 etcd（EtcdRouteInformer）或 CM（RouterObserver 观察者通知）获取实例 → RouteReconciler（拓扑×在线实例）→ SHM 奇偶协议写路由表；跨 DomainId TCP 转发；本容器业务进程只读该 SHM；与业务进程统一使用 `FrameworkTransport`，额外承担跨 DomainId TCP 转发网关 |
 | 2 | Gateway | `GATEWAY = 2` | `gateway` | server 容器 ×2 | server | 玩家 TCP/WebSocket 接入、心跳、uid↔session 映射、CS 下行拦截器 |
 | 3 | Login | `LOGIN = 3` | `login` | login 容器 ×2 | login | HTTP 注册/登录、OAuth 2.0（Google/Facebook/Apple）、token/session 分发 |
 | 4 | DBAgent | `DB_AGENT = 4` | `dbagent` | server ×2 + battle ×2 + global ×2 + login ×2 + payment ×2 | 各业务容器 | MySQL 访问代理、动态建表、读写 RPC |
@@ -155,35 +160,35 @@ graph TD
 单台主机的典型部署：
 
 ```text
-Host 1（clustermanager 容器，region=0）
+Host 1（clustermanager 容器，domain_id=0）
 ├── ClusterManager  ×4   (cm 0..3，CM 模式控制面；etcd 模式下被跳过)
 
-Host 2（login 容器，region=1）
+Host 2（login 容器，domain_id=1）
 ├── etcd           ×3  (发现后端，独立平台组件)
 ├── Redis          (路由表持久化 / 热数据)
-├── Router         ×2   (index0/1 双活：转发 + CAS 互斥写表)
+├── Router         ×2   (instance_id0/1 双活：转发 + CAS 互斥写表)
 ├── Login          ×2
 └── DBAgent        ×2
 
-Host 3（server 容器，region=2）
-├── Router         ×2   (index0/1 双活：转发 + CAS 互斥写表)
+Host 3（server 容器，domain_id=2）
+├── Router         ×2   (instance_id0/1 双活：转发 + CAS 互斥写表)
 ├── DBAgent        ×2
 ├── Gateway        ×2
 ├── Scenes         ×2
 └── Logic          ×2
 
-Host 4（global 容器，region=3）
-├── Router         ×2   (index0/1 双活：转发 + CAS 互斥写表)
+Host 4（global 容器，domain_id=3）
+├── Router         ×2   (instance_id0/1 双活：转发 + CAS 互斥写表)
 ├── Global         ×2
 └── DBAgent        ×2
 
-Host 5（battle 容器，region=4）
-├── Router         ×2   (index0/1 双活：转发 + CAS 互斥写表)
+Host 5（battle 容器，domain_id=4）
+├── Router         ×2   (instance_id0/1 双活：转发 + CAS 互斥写表)
 ├── DBAgent        ×2
 └── Battle         ×2
 
-Host 6（payment 容器，region=6）
-├── Router         ×2   (index0/1 双活：转发 + CAS 互斥写表)
+Host 6（payment 容器，domain_id=6）
+├── Router         ×2   (instance_id0/1 双活：转发 + CAS 互斥写表)
 ├── Payment        ×2
 └── DBAgent        ×2
 
@@ -204,10 +209,10 @@ ClusterManager 是集群在 **CM 模式下的唯一控制面**，负责服务注
 
 | 维度 | 职责 |
 |------|------|
-| **服务注册** | 业务进程 TCP 连接 CM 后发送 `RouterRegister{host, port}`，CM 从 `package->src()` 获取 `server_id`，推导 `server_type`/`region`/`instance_id`，存入 `clients_` 内存表 |
+| **服务注册** | 业务进程 TCP 连接 CM 后发送 `RouterRegister{host, port}`，CM 从 `package->src()` 获取 `server_id`，推导 `server_type`/`domain_id`/`instance_id`，存入 `clients_` 内存表 |
 | **Redis 持久化** | `redis.HSetRouteEntry(pb_entry)` + `version = redis.IncrRouteVersion()`，保证多 CM 实例幂等（HSET 覆盖写同一 key） |
 | **心跳检测** | CM 通过层级时间轮（TimerWheel）管理心跳超时（15s 超时，3s 探测间隔）；超时标记 `healthy=false`，触发 Redis 更新 + 观察者通知 |
-| **观察者通知** | CM 维护 `observers_`（所有 Region 的 Router 连接），注册变更时通过 TCP 推送 `RouteTableChange{event_type, server_id, ..., version}` |
+| **观察者通知** | CM 维护 `observers_`（所有 DomainId 的 Router 连接），注册变更时通过 TCP 推送 `RouteTableChange{event_type, server_id, ..., version}` |
 | **全量同步** | Router 启动注册为观察者或 SHM 脏状态检测时，CM 回复 `RouteTableFullSync`（含当前所有注册条目和版本号） |
 | **启动恢复** | CM 启动时 `HGetAllRouteEntries` 从 Redis 全量恢复 `clients_` 内存表 |
 
@@ -235,51 +240,89 @@ CM 检测断线（OnDisconnect）：
 | CM → Redis | 多 CM 同时写不冲突 | `HSET` 覆盖写 + `INCR` 原子递增 | 全局有序 |
 | Router 去重 | 过滤 4 个 CM 重复通知 | `notify_version > last_applied` 比较 | 1 次注册仅 1 次 SHM 更新 |
 
-### 3.2 Router（转发面 + SHM 路由表维护，每 Region ×2，region=0 除外）
+### 3.2 Router（转发面 + SHM 路由表维护，每 DomainId ×2，domain_id=0 除外）
 
-Router 在每个业务容器中承担双重职责：跨 Region TCP 转发 + 本机 SHM 路由表维护。每 Region 部署 **2 个实例**（双活写表，`router <region> <index>` 启动，index 1 端口 = index 0 + 100）：
+Router 在每个业务容器中承担双重职责：跨 DomainId TCP 转发 + 本机 SHM 路由表维护。每 DomainId 部署 **2 个实例**（双活写表，`router <domain_id> <instance_id>` 启动，instance_id 1 端口 = instance_id 0 + 100）：
 
-- **两实例均写表（双活）**：`RouteTableShmWriter` 的每个写操作由 SHM `version` 的 **CAS 互斥**保护——`BeginWrite()` 将偶数 version 用 `compare_exchange` 置脏（奇数），失败/遇奇则自旋；任意时刻至多一个 writer 位于脏区间，因此两个 Router 进程可并发写同一张 Region 表而不撕裂、不破坏奇偶校验。任一实例故障，另一实例继续独立写表（故障转移）。
-- **残留脏自愈**：writer 崩溃在脏区间会使 version 停于奇数；`BeginWrite()` 自旋超阈值后由唯一赢家 CAS 复位为偶数，转为常规重建路径，化解读写死锁。
+- **两实例均写表（双活）**：`RouteTableShmWriter` 的每个写操作由 SHM `version` 的 **CAS 互斥**保护——`BeginWrite()` 将偶数 version 用 `compare_exchange` 置脏（奇数），失败/遇奇则自旋；任意时刻至多一个 writer 位于脏区间，因此两个 Router 进程可并发写同一张 DomainId 表而不撕裂、不破坏奇偶校验。任一实例故障，另一实例继续独立写表（故障转移）。
+- **残留脏自愈**：writer 崩溃在脏区间会使 version 停于奇数、`writer_pid` 保留已死进程 PID；`BeginWrite()` 通过 `ProcessIsAlive()` 判定 owner 已死后以 CAS 接管 `writer_pid`，直接在奇数区间继续写入并交由 `EndWrite()` 复位为偶数，化解读写死锁（见 5.4）。
 - **只读侧不变**：消费者读偶数版本、奇数重试；双实例写表不改变既有乐观锁读协议。
 
 | 维度 | 职责 |
 |------|------|
-| **转发面** | 接收本 Region 业务进程通过 SHM 投递的跨 Region 消息，解析 `msg.head.dst`，TCP 转发到目标 Region 的 Router |
+| **转发面** | 接收本 DomainId 业务进程通过 SHM 投递的跨 DomainId 消息，解析 `msg.head.dst`，TCP 转发到目标 DomainId 的 Router |
 | **路由表来源（etcd 模式）** | `EtcdRouteInformer` 起步 `GetPrefix` 全量快照，随后 Watch 增量事件；经 `RouteReconciler`（静态拓扑 × 在线 etcd 实例 → 路由条目）收敛后写 SHM |
 | **路由表来源（CM 模式）** | 连接所有 4 个 CM 实例作为观察者，接收 `RouteTableChange` 通知；版本去重（`notify_version > last_applied`）后增量/全量更新 SHM |
 | **SHM 写入（奇偶协议）** | `version++(奇数) → 修改数据 → version++(偶数)`；消费者读到奇数版本时重试，防止读到半写数据 |
 | **脏状态恢复** | `OnTick()` 检测 SHM version 持续奇数超过阈值 → CM 模式 `SendRawToCM(FULL_SYNC_REQ)` 全量重建；etcd 模式重新 `GetPrefix` 全量快照 |
-| **RouterAccess** | TCP Server：接收本 Region 业务进程注册连接（绑定 `server_id → connection`）和 CM 观察者通知；非注册/非通知包走 `transport.Forward` |
+| **RouterAccess** | TCP Server：接收本 DomainId 业务进程注册连接（绑定 `server_id → connection`）和 CM 观察者通知；非注册/非通知包走 `transport.Forward` |
+
+**Router 子模块隔离与降级**：Router 进程内显式区分 `RouteTableWriter`（写表）与 `Forwarder`（跨域转发）两个子模块，各自独立指标与降级行为：
+
+| 子模块 | 故障表现 | 降级行为 | 独立指标 |
+|---|---|---|---|
+| `RouteTableWriter` | CAS 抢锁失败 / SHM attach 失败 / version 持续奇数 | 保留上一版快照继续服务读取；写入失败告警，不停止转发 | 写失败次数、持锁等待时长、脏区间时长 |
+| `Forwarder` | 目标 domain_id Router TCP 不可达 | 丢弃并计数（无跨 domain_id 重试），本域 SHM 直投不受影响 | 转发失败数、按目标 domain_id 的 RTT、连接重建次数 |
+
+两者不互相阻塞：写表失败时仍可使用已有路由快照转发；转发失败时路由表仍正常更新。任一子模块不健康不得判定 Router 为 Ready（readiness 要求两者均可用）。
 
 #### SHM 路由表结构（Router 写入，消费者只读）
 
 ```cpp
-// src/common/shm/shm_routetable.h
+// src/common/cache/routetable.h
 static constexpr uint32_t kMaxRouteEntries = 256;
 static constexpr uint64_t kRouteTableMagic = 0x4E424D535F52544CULL;
+static constexpr uint32_t kRouteTableLayoutVersion = 1;
+inline std::string RouteTableShmName(uint32_t domain_id) {
+    return "nimbus_route_table_d" + std::to_string(domain_id);
+}
 
 #pragma pack(push, 1)
-struct RouteTableHeader {
-    uint64_t magic = kRouteTableMagic;           // 魔数校验
-    ipc::shm::ShmAtomic<uint64_t> version{0};    // 乐观锁版本号（奇数=写入中）
-    uint32_t capacity = kMaxRouteEntries;        // 256
+struct RouteTableHeader {                              // 128 bytes
+    uint64_t magic = kRouteTableMagic;
+    ipc::shm::ShmAtomic<uint64_t> version{0};          // 奇数=写入中，偶数=一致
+    uint32_t capacity = kMaxRouteEntries;
     uint32_t entry_count = 0;
     uint64_t last_full_update_ms = 0;
-    uint8_t reserved[96] = {};
-};  // 128 bytes
-
-struct RouteEntryShm {                        // 固定 88 字节
-    uint32_t server_id;
-    uint32_t server_type;
-    char host[64];                             // 固定长度，无指针
-    uint32_t port;
-    uint32_t region;
-    uint32_t instance_id;
-    uint8_t healthy;
-    uint8_t reserved[3];
+    ipc::shm::ShmAtomic<uint32_t> writer_pid{0};       // 持锁 writer PID（崩溃接管）
+    uint32_t layout_version = 0;                       // = kRouteTableLayoutVersion
+    uint8_t reserved[88] = {};
 };
 #pragma pack(pop)
+```
+
+`RouteEntryShm` 由 `src/thirdparty/protos/pbfile/routetable.proto` 经 `proto2shm.py` 生成，字段为 `server_id / server_type / host[64] / port / domain / instance_id / healthy / ipc_backend[16] / framework_epoch / domain_id`；其中 `domain` 是部署域编号（配置字段统一采用 domain_id 词根），`domain_id` 是 SHM 可见性边界标签，二者默认 1:1 对齐，由 `IpcBackendConfig::EffectiveDomainId()` 计算。后三项用于链路级能力协商，`CMRouteResolverAdapter::CanSend()` 校验收发端 backend/epoch 一致，未知能力拒绝投递。段名按 domain_id 隔离，Router 重启 `open_or_create` 保留既有段，`magic + layout_version` 不匹配才删除重建。
+
+#### 路由表可见域与跨 DomainId 读取
+
+`nimbus_route_table_d<domain_id>` 由**对应 domain_id 的 Router 写入**，条目集合为 **全集群静态拓扑 × 在线实例的交集**，而不是只包含本 domain_id 实例。跨 domain_id 目标（如 Global Leader）之所以可解析，依据就是这一点：
+
+- **写入侧**：无论 etcd 模式（Watch 事件广播到所有 DomainId Router）还是 CM 模式（观察者通知广播到所有 Router），控制面变更都推送给每个 domain_id 的 Router，由各自写入本 domain_id 的表；因此每张表都包含全集群条目。
+- **读取侧**：同一容器内的业务进程只 attach **本 domain_id 的那张表**；`RouteLookupByType` / `RouteLookupLeader` 返回的目标可能属于其他 domain_id。
+- **选路侧**：`TransportSelector` 比较目标条目的 `domain_id` 与本地 `effective_domain_id_`，不等时由 `FrameworkTransport::DoSend` 改投本机 Router，内层 `Package.dst` 保留最终目标；下一跳由 Router 的 `LookupRouterByDomain()` 决定。
+- **一致性边界**：各 domain_id 的表是**最终一致**的（etcd Watch 或 CM 通知到达时间不同），Leader 选举基于各消费者本地快照，切换窗口内短暂不一致是允许的，由接收方 `IsLeader()` 二次校验和请求侧重试兜底（见 3.9）。
+
+```mermaid
+sequenceDiagram
+    participant L as Logic(domain_id=2)
+    participant T as 本容器 SHM 路由表 r2
+    participant R2 as Router(domain_id=2)
+    participant R3 as Router(domain_id=3)
+    participant G as Global(domain_id=3)
+
+    L->>T: RouteLookupLeader(GLOBAL)
+    T-->>L: instance_id 最小健康实例（domain_id=3）
+    L->>L: 目标 domain_id(3) != effective_domain_id_(2)，改投本机 Router
+    L->>R2: 同域 SHM svc_<router_2>（内层 dst 保持最终目标）
+    R2->>R2: LookupRouterByDomain(3)
+    R2->>R3: framework TcpTransport
+    R3->>G: 同域 SHM 直投
+    G->>G: IsLeader() 二次校验
+    alt 仍是 Leader
+        G-->>L: 正常处理
+    else 已退位
+        G-->>L: RESULT_NOT_LEADER（请求侧重试，见 3.9）
+    end
 ```
 
 ### 3.3 Gateway
@@ -289,7 +332,7 @@ Gateway 是玩家接入网关，同时支持 **TCP** 和 **WebSocket** 两种客
 | 项 | 内容 |
 |----|------|
 | 继承 | `GatewayService : public ServiceBase` |
-| ITransport | `LocalTransport`（同 region SHM 直连 + 跨 region 自动投本机 Router） |
+| ITransport | `FrameworkTransport`（`MakeFrameworkTransport`，同域 SHM 直投 + 跨域经本机 Router） |
 | IMessageHandler | `GatewayHandler`（继承 `MessageHandler`） |
 | 客户端接入 | `ClientAccess`（TCP 长连接）+ `WebSocketAccess`（WebSocket，独立 IClientAccess 实现） |
 | 职责 | uid↔session 映射、心跳超时踢人、CS 下行拦截（GM 命令过滤） |
@@ -302,11 +345,11 @@ Login 提供 HTTP 登录注册 + OAuth 2.0 第三方认证。
 | 项 | 内容 |
 |----|------|
 | 继承 | `LoginService : public ServiceBase` |
-| ITransport | `LocalTransport` |
+| ITransport | `FrameworkTransport` |
 | IMessageHandler | `LoginHandler` |
 | HTTP | 内嵌 HttpServer，路由 `/register`、`/login`、`/oauth/google`、`/oauth/facebook`、`/oauth/apple` |
 | OAuth | 授权码模式 + JWT 验证；id_token 验签（JWKS endpoint） |
-| 数据持久化 | 经 LocalTransport → SHM → DBAgent |
+| 数据持久化 | 经 `FrameworkTransport` → SHM → DBAgent |
 | Token | 签发 JWT access_token + Redis 中 session 记录 |
 
 ### 3.5 DBAgent
@@ -316,7 +359,7 @@ DBAgent 是 MySQL 统一访问代理，业务服务 **绝不应** 直接持有 m
 | 项 | 内容 |
 |----|------|
 | 继承 | `DBAgentService : public ServiceBase` |
-| ITransport | `LocalTransport` |
+| ITransport | `FrameworkTransport` |
 | IMessageHandler | `DBAgentHandler` |
 | MySQL | 每实例一个连接池；动态建表（从 protobuf Descriptor 读取表结构，`GenerateCreateTableSQL` 自动生成 DDL） |
 | 数据表 | protobuf message 名即表名；DBAgent 启动时自动 `CREATE TABLE IF NOT EXISTS`（`CreateTable` 方法） |
@@ -329,12 +372,12 @@ Logic 是业务核心。
 | 项 | 内容 |
 |----|------|
 | 继承 | `LogicService : public ServiceBase` |
-| ITransport | `LocalTransport` |
+| ITransport | `FrameworkTransport` |
 | IMessageHandler | `LogicHandler` |
 | 玩家数据 | Redis 热数据 + DBAgent 持久化 |
-| OnBefore 钩子 | `LogicHandler::OnBefore` 中打开玩家共享内存块（`UserInfoWrap::ShmUserInfo`，`SharedMemory<DBUserInfo>`），为同进程同 region 跨 Logic 实例共享 |
+| OnBefore 钩子 | `LogicHandler::OnBefore` 中打开玩家共享内存块（`UserInfoWrap::ShmUserInfo`，`SharedMemory<DBUserInfo>`），为同进程同 domain_id 跨 Logic 实例共享 |
 | GM 命令 | cmd 表中注册 GM 命令处理器，支持在线 GM 指令下发 |
-| CS 路径 | Gateway → LocalTransport(SHM) → LogicHandler → OnMessage → 业务处理 → LocalTransport.Send(SHM) → Gateway → ClientAccess |
+| CS 路径 | Gateway → `FrameworkTransport`(SHM) → LogicHandler → OnMessage → 业务处理 → `FrameworkTransport.Send`(SHM) → Gateway → ClientAccess |
 
 ### 3.7 Battle
 
@@ -343,7 +386,7 @@ Battle 是独立战斗服务，承担完整的战斗引擎职责。
 | 项 | 内容 |
 |----|------|
 | 继承 | `BattleService : public ServiceBase` |
-| ITransport | `LocalTransport` |
+| ITransport | `FrameworkTransport` |
 | IMessageHandler | `BattleHandler` |
 | 核心组件 | `BattleEngine`（工厂 + 注册表）、`BattleInstance`（单场战斗状态）、`BattleRule`（胜负判定规则）、`SettleManager`（结算分发）、`StatsManager`（战报统计） |
 | BattleEngine | `CreateBattle(SSBattleInitReq)` → 生成 `battle_id`（`next_battle_id_++`）→ 注册到 map；`OnTick()` 推进所有活跃 BattleInstance；`HandleAction(SSBattleActionReq)` 处理玩家操作 |
@@ -356,7 +399,7 @@ Battle 是独立战斗服务，承担完整的战斗引擎职责。
 | 项 | 内容 |
 |----|------|
 | 继承 | `ScenesService : public ServiceBase` |
-| ITransport | `LocalTransport` |
+| ITransport | `FrameworkTransport` |
 | IMessageHandler | `ScenesHandler` |
 | 职责 | 场景、地图、房间/大厅、位置广播；gRPC 预留 Scenes 跨语言接口 |
 
@@ -369,7 +412,7 @@ Global 是集群的 **全局协调层**，负责在线统计、排行榜、全�
 | 项 | 内容 |
 |----|------|
 | 继承 | `GlobalService : public ServiceBase` |
-| ITransport | `LocalTransport`（同 Region SHM + 跨 Region 经本机 Router） |
+| ITransport | `FrameworkTransport`（同域 SHM + 跨域经本机 Router） |
 | IMessageHandler | `GlobalHandler` |
 | 在线统计 | 各 Logic 实例上报在线人数，Global 汇总 |
 | 排行榜 | `HandleRankingUpdate` / `HandleGetRanking` |
@@ -383,33 +426,30 @@ Global 是集群的 **全局协调层**，负责在线统计、排行榜、全�
 **Leader 不是"选"出来的，而是"算"出来的。** 所有进程（Global 自身、Logic、Scenes、Gateway）通过 `INode::RouteLookupLeader(server_type)` 从 SHM 路由表读取同类型所有健康实例，取 `instance_id` 最小者为 Leader：
 
 ```cpp
-// ServiceBase::RouteLookupLeader（src/common/foundation/servicebase.cpp）
+// ServiceBase::RouteLookupLeader（src/common/foundation/servicebase.cpp:494）
 uint32_t ServiceBase::RouteLookupLeader(uint32_t server_type) const
 {
-    // 乐观锁读取 SHM
+    auto* hdr = route_table_header_;
+    if (!hdr)
+    {
+        const_cast<ServiceBase*>(this)->OpenRouteTableShm();
+        hdr = route_table_header_;
+        if (!hdr) return 0;
+    }
+
     for (int retry = 0; retry < 3; ++retry)
     {
         uint64_t v1 = hdr->version.load(std::memory_order_acquire);
-        if (v1 & 1) continue;  // 奇数：写入中，重试
+        if (v1 & 1) continue;               // 奇数：写入中，重试
 
-        // 收集所有 healthy 的指定类型实例，取 instance_id 最小者
-        uint32_t leader_id = 0;
-        uint32_t min_instance_id = 0xFFFFFFFF;
-        for (uint32_t i = 0; i < count; ++i)
-        {
-            if (entries[i].server_type == server_type && entries[i].healthy)
-            {
-                uint32_t instance_id = entries[i].instance_id;
-                if (instance_id < min_instance_id)
-                {
-                    min_instance_id = instance_id;
-                    leader_id = entries[i].server_id;
-                }
-            }
-        }
+        uint32_t count = SafeEntryCount(hdr);
+        const auto* entries = GetEntriesPtr(hdr);
+        // 仅从健康实例中按 instance_id 升序选 Leader（全集群唯一）
+        uint32_t const leader_id =
+            nimbus::common::router::SelectLeader(entries, count, server_type);
 
         uint64_t v2 = hdr->version.load(std::memory_order_acquire);
-        if (v1 == v2) return leader_id;  // 版本稳定，数据一致
+        if (v1 == v2) return leader_id;     // 版本稳定，数据一致
     }
     return 0;
 }
@@ -445,14 +485,22 @@ int GlobalService::OnTick()
 
 #### 消息路由
 
-**发送方（Logic/Scenes → Global）**：`LocalTransport::SendToType` / `AsyncRequest` 对 `GLOBAL` 类型特殊处理，使用 `RouteLookupLeader` 选择 Leader 实例：
+**发送方（Logic/Scenes → Global）**：类型路由解析已上移到 `ServiceBase::ResolveDstByType()`，`FrameworkTransport::SendToType` 调用它得到目标 `server_id`；`GLOBAL` 使用 Leader 顺位，`LOGIC` 使用 uid 分片 owner，其余类型按同 domain_id 健康优先：
 
 ```cpp
-// localtransport.cpp
+// src/common/foundation/servicebase.cpp:616 ResolveDstByType
 if (server_type == protocol::ServerType::GLOBAL)
-    dst_server_id = node_.RouteLookupLeader(server_type);
-else
-    dst_server_id = node_.RouteLookupByType(server_type);
+{
+    dst = RouteLookupLeader(server_type);   // 路由表 Leader 顺位，全集群唯一
+    via = "leader";
+}
+else if (server_type == protocol::ServerType::LOGIC)
+{
+    const uint32_t shard_index = utils::GetShardIndexFromUid(uid);
+    uint32_t owner = RouteLookupOwner(server_type, shard_index);
+    // owner 健康则钉 owner；否则同机/跨机健康替补
+}
+// 其他无状态类型：同 domain_id 健康优先 → 跨 domain_id 健康兜底
 ```
 
 **接收方（Global Follower 拒绝请求）**：`GlobalHandler::OnBefore` 检查 Leader 状态，非 Leader 回复 `RESULT_NOT_LEADER`：
@@ -487,7 +535,9 @@ Global-1 (instance_id=0, Leader) 宕机
         └─ IsLeader() = true → BECOME LEADER
 ```
 
-**切换延迟**：CM 心跳超时（15s）+ Router SHM 更新（毫秒级）+ 消费者下次读取（即时）+ Global 自身检测（下一个 OnTick）。总延迟主要由 CM 心跳超时决定。
+**切换延迟**：CM 心跳超时（15s；etcd 模式由 lease TTL 决定，生产取值需写入配置基线）+ Router SHM 更新（毫秒级）+ 消费者下次读取（即时）+ Global 自身检测（下一个 OnTick）。总延迟主要由控制面故障检测时间决定。
+
+**切换期请求语义**：Follower 在 `OnBefore` 返回 `RESULT_NOT_LEADER` 时不做任何状态变更。请求方收到该错误后必须重试，重试策略由业务层定义（建议指数退避 + 有限次数，覆盖切换窗口），且必须携带业务幂等键；`AsyncRequestTracked` 的 3s 超时不自动重试。etcd 模式各 domain_id 路由表最终一致，切换窗口内短暂出现多个消费者认知不一致属允许行为，由目标端 `IsLeader()` 二次校验兜底。Global 的状态快照（7.2 `global:state_snapshot:{version}`）用于新 Leader 恢复，不用于请求重放。
 
 #### Global 与 Battle 的职责分工
 
@@ -498,7 +548,7 @@ Global-1 (instance_id=0, Leader) 宕机
 
 ### 3.10 Payment（支付服务，×2）
 
-Payment 是独立于业务逻辑的支付服务（`PAYMENT = 10`，独立 region=6 容器），以 **Bridge** 桥接模式装配各支付组件：
+Payment 是独立于业务逻辑的支付服务（`PAYMENT = 10`，独立 domain_id=6 容器），以 **Bridge** 桥接模式装配各支付组件：
 
 ```text
 transport(ServiceBase) → ProviderRegistry → OrderStore/OrderManager → PaymentHandler/PaymentHttpHandler
@@ -520,47 +570,124 @@ transport(ServiceBase) → ProviderRegistry → OrderStore/OrderManager → Paym
 
 ### 4.1 通信分层
 
-```text
-业务 Service / MessageHandler
-          │ ITransport
-          ▼
-   CompositeTransport
-      ┌───┴──────────────┐
-      │                  │
-同机目标              跨 Region 目标
-LocalTransport        RemoteTransport
-      │                  │
-iceoryx2 Node/Service  本机 Router → TCP → 目标 Router
-      │                  │
-iceoryx2 SHM Service   目标端 LocalTransport
+```mermaid
+flowchart TD
+    A[业务 Service / MessageHandler] --> B[ITransport = FrameworkTransport]
+    B --> C{TransportSelector · kAuto}
+    C -->|同域 domain_id 相同| D[framework ShmTransport → svc_server_id]
+    C -->|跨域 domain_id 不同| E[SHM 投本机 Router]
+    E --> F[Router framework TcpTransport]
+    F --> G[目标 domain_id Router]
+    G --> D
+    B --> H[BroadcastPublisher → bcast_domain_type]
+    H --> I[本 domain_id 内 Pub-Sub 广播]
+    B --> J[FrameworkCMTransport · 控制面]
+    J --> K[ClusterManager TCP 注册/心跳]
 ```
 
-`ITransport` 隔离业务服务与传输实现。`CompositeTransport` 以目标 Region 选择本机共享内存或跨 Region TCP；路由表只用于目标解析和健康过滤。iceoryx2 管理同机 Service 发现与样本传递，etcd/CM 管理集群节点注册和 Region 路由，两者职责分离。
+`ITransport` 是业务与传输实现之间的唯一接口，工厂 `MakeFrameworkTransport()` / `MakeFrameworkCMTransport()` 分别创建数据面与控制面实例（无旧实现回落分支）。路由表仅用于目标解析、健康过滤与能力协商；`ipc::framework` 负责本机端点与共享内存样本，etcd/CM 负责集群节点注册与 DomainId 路由，两者职责分离。
 
 ### 4.2 通信模式与消息契约
 
-| 模式 | 用途 | 本机承载 | 跨 Region 承载 |
+| 模式 | 用途 | 本机承载 | 跨 DomainId 承载 |
 |---|---|---|---|
-| Publish-Subscribe | 可广播事件、状态通知 | iceoryx2 Publisher/Subscriber | Router/TCP 事件 envelope |
-| Request-Response | 定向命令、查询 | iceoryx2 Client/Server | Router/TCP 请求/响应 envelope |
-| Event | 线程唤醒和状态提示 | iceoryx2 Event 或运行时通知 | Router 控制消息；不承载可靠业务数据 |
-| 客户端下行 | 服务端向玩家连接发送 | Gateway ClientAccess/WebSocketAccess | Gateway 外部连接 |
+| Push-Pull 单播 | 定向命令、查询、回包 | framework `Publisher` / `Subscriber`，`svc_<server_id>` SHM ring | SHM 投本机 Router → framework `TcpTransport` → 目标 Router |
+| Pub-Sub 广播 | 可广播事件、状态通知 | `BroadcastPublisher` / `BroadcastSubscriber`，`bcast_<domain_id>_<server_type>` | 不支持；业务按 domain_id 逐目标单播 |
+| RPC 请求响应 | 同步语义的异步请求 | `AsyncRequestTracked` + pending map + `request_id` + 超时/取消 | 同域/跨域对业务透明，request_id 在发送端维护 |
+| 客户端下行 | 服务端向玩家连接发送 | `ITransport::SendToClient` → `INode::SendToClient` → Gateway ClientAccess/WebSocketAccess | Gateway 外部连接 |
 
-每条通道声明 service name、pattern、schema_id/version、最大样本尺寸、端点上限、队列深度、deadline、可靠性和溢出策略。启动时检查底层配置是否支持所声明语义，不支持则配置失败。request/response 使用 request_id、deadline、错误码和幂等键；广播事件不承担唯一目标确认。
+`Send / SendToType / Broadcast / AsyncRequest / AsyncRequestTracked` 构成发送主接口，`OnPackage` 将解码后的包交给业务 Handler，`ReplyToSender / PublishToType / BroadcastType` 为 Sink 便捷方法。`request_id` 由发送端生成（`pid << 32 | counter`）、超时默认 3s；重复回复、已取消请求的迟到回复均直接丢弃，不产生业务副作用。广播不承担唯一目标确认，无订阅者返回成功并丢弃。
 
-### 4.3 Iceoryx2Transport
+**`request_id` 唯一性边界**：低 32 位 `counter` 在当前实现中单调递增，回绕后可能复用同一 pid 下的旧 id；同一宿主机 PID 复用（进程重启后取得旧 PID）也可能与残留 pending 冲突。3s 超时窗口内冲突概率极低，但业务不得假设 `request_id` 全局永久唯一。路线图：混入进程启动 epoch 或单调时钟低位，并在回绕时主动清空 pending map。当前版本要求业务侧对**写操作**自带幂等键（如 `order_id` / `battle_id` / `uid+seq`），不能仅依赖 `request_id` 去重。
 
-`Iceoryx2Transport` 封装 iceoryx2 C++ binding，管理进程级 Node 和通道级 Service/端点。发布端对共享内存样本 loan，在样本内写入固定布局 envelope 与 POD payload 后 send；接收端 receive 只读样本，完成 Handler 后由 RAII 句柄释放。`IMessageHandler` 只接收 Nimbus envelope/Payload view，不接触第三方 sample 类型。
+### 4.3 ipc::framework 数据面
 
-Payload 采用标准布局、固定宽度字段，不包含进程私有指针、普通动态容器或裸 Protobuf 对象。Protobuf 继续用于网络 schema 和非热点业务；同机传输避免额外的完整 Payload 复制，但边界转换仍可能复制，因此不定义为端到端零拷贝。
+`ipc::framework` 是自研 IPC 框架层（`src/thirdparty/ipc/framework/`），向上提供 `Node / Service / Publisher / Subscriber / BroadcastPublisher / BroadcastSubscriber / Chunk / TransportSelector / IRouteResolver` 等原语，向下复用本库的 `shm/`（共享内存队列与 Pub-Sub）与 `net/`（Boost.Asio TCP）。`FrameworkTransport` 是它在业务侧的适配器，不向 Handler 暴露 framework 内部类型。
 
-### 4.4 RemoteTransport 与 Router
+**进程级 `Node`** 持有 `io_context`、可选的 TCP 监听与 `Service` 工厂，并注入 `IRouteResolver` 驱动 `TransportSelector`；其生命周期必须长于其创建的 Service/Publisher/Subscriber。**逻辑端点 `Service`** 持有 `ServiceConfig`，按 `ChannelMode` 创建 Push-Pull 或 Pub-Sub 端点；每个 Service 仅允许一个 Subscriber，可有多个 Publisher（MPSC）。
 
-目标 Region 与本机不同，`RemoteTransport` 将 Protobuf 网络 envelope 发送到本机 Router。Router 按版本化路由视图选目标 Region Router，经 TCP 转发；目标端将消息交给对应业务服务。跨机消息不包含共享内存地址、句柄或本机 ABI 数据。request_id 在两端 Transport 维护映射，网络断连或 deadline 到期返回统一错误。
+**SHM 实际机制**（非第三方 IPC binding）：`ShmTransport` 包装 `ShmQueueBase`，底层为 `ShmQueue<SpscDescriptorRing>` / `ShmQueue<MpscDescriptorRing>`。点对点 ring 名 `fw_d<domain_id>_<service>`，pool domain_id `0x80000000 | domain_id`；descriptor（32B）与 payload 分离，payload 池采用 `{4096,512,64}` 三级 slab，并用 generation 字段防 ABA。广播走 `shm::PublishStream`，段名 `d<domain_id>_<service>`，pool domain_id `0x40000000 | ServiceId`。`Chunk` 为共享内存借用句柄，由 RAII 释放；边界转换仍可能复制，因此不宣称端到端零拷贝。
 
-### 4.5 错误、背压与可观测性
+**DomainId 与选路**：`Domain` 是共享内存可见性边界，`IpcBackendConfig::EffectiveDomainId(local_domain_id)` 默认取 `domain`（可用 `NIMBUS_IPC_FRAMEWORK_DOMAIN_ID` 覆盖）。`TransportSelector::kAuto` 规则：未解析到路由时回落本地 SHM（单机闭环）；解析到路由且 `entry.domain_id == local_domain_id || kAnyDomain` 时走本地 SHM；异 DomainId 且有 endpoint 时走 TCP。`FrameworkTransport::DoSend` 以 `cross_domain = (route.domain_id != effective_domain_id_)` 区分：业务进程跨区时把投递目标换为 `RouteLookupLocalRouter()`（仍同域 SHM），Router 侧换为目标 domain_id Router（异域 → TCP）；内层 `Package.dst` 始终保留最终目标。
 
-传输错误统一为 `NoService`、`IncompatibleSchema`、`LoanExhausted`、`QueueFull`、`DeadlineExceeded`、`PeerUnavailable`、`Stopped`。每条通道使用有限容量；满载时依声明拒绝或丢弃并记录计数，不允许无界内存增长。关键指标包括发送/接收数、P50/P95/P99、样本 loan 失败、队列积压、丢弃/拒绝、request timeout、端点重建和样本持有时长。
+### 4.4 FrameworkTransport 与 Router 跨域转发
+
+`FrameworkTransport` 承担数据面全部职责：
+
+- **发送**：`Send` / `SendToType` 经 `ResolveDstByType()` 得到目标后调用 `DoSend`；`Broadcast` 编码 `Package` 后走本地 Pub-Sub。
+- **请求响应**：`AsyncRequest` 转调 `AsyncRequestTracked`，建立 `Pending` + 3s 超时定时器；`CancelRequest` 摘除 pending、取消定时器并以空回调通知一次；`HandlePackage` 先按 `request_id` 命中 pending，否则经 `OnPackage` 进入业务 Handler。
+- **优雅停止**：`QuiesceIngress()` 置 `accepting_=false`、停止两个 Subscriber 并取消全部 pending；`InFlightCount()` 返回在途 Handler 数与 pending 数之和，`ServiceBase::Drain` 以此判断可安全退出。
+- **路由刷新**：`RefreshRoutesFromShm()` 每 500ms 比对 SHM 路由表版本，增量刷新 `CMRouteResolverAdapter` 快照；`CanSend()` 校验收发端 `ipc_backend` / `framework_epoch`，未知能力拒绝投递。
+
+Router 与业务进程统一使用 `FrameworkTransport`，额外承担跨 DomainId TCP 转发网关。跨机消息只包含 Protobuf 网络 envelope，不含共享内存地址、句柄或本机 ABI 数据。
+
+`FrameworkCMTransport` 是控制面适配器：启动时建立独立 `Node`，通过 framework `TcpTransport` 连接各 CM，首次连接与每次重连均发送 `RouterRegister{server_id, ipc_backend, framework_epoch, domain_id}`；注册 ACK 按 1s→8s 指数退避重试（最多 5 次），心跳由底层 `ipc::net::Connection` 提供。
+
+### 4.5 线程模型与串行执行约束
+
+> **执行约束**：会修改业务状态的回调统一在同一业务事件循环上串行执行；纯解码可在其他线程完成，但不得触碰业务状态。框架 IO 与业务 IO 不共享执行线程，也不引入外部中间件抽象。
+
+| 执行器 | 负责 | 禁止 |
+|---|---|---|
+| 业务 `io_context`（`node_.io_context()`） | `ServiceBase::Run`、`MessageHandler::OnMessage`、`AsyncRequest` 的 timer 与回调 | 不执行 framework TCP 连接/心跳回调 |
+| framework `Node.io_context`（`io_threads=1`） | `TcpTransport` 的 connect / heartbeat / reconnect | 不执行业务 Handler |
+| SHM `Subscriber::Start` 接收线程 | 取 `Chunk`、解码 `PackageHead`、dispatch 到业务 io | 不直接调用业务 Handler |
+| 业务 TimerWheel | 业务超时/重试 | 不承载 RPC pending timer，避免双时钟语义 |
+
+Handler 与 RPC pending 回调在同一业务 io 上串行执行，视为互斥执行域；纯解码可重入，但不得触碰 Handler 状态。`FrameworkTransport::io_context()` 始终返回业务 io；框架 io 仅通过 `FrameworkIoContext()` / `FrameworkCMTransport::FrameworkIoContext()` 暴露用于诊断，两者地址必然不同，且不得用于投递业务 Handler。
+
+### 4.6 QoS 与端点兼容契约
+
+> **兼容契约**：`QosConfig` 提供容量、等待策略与载荷上限；这三项声明写入 SHM 段头并在 attach 时逐项比对，链路语义仍由 adapter 在配置期校验。不依赖外部中间件的发现或抽象层。
+
+`QosConfig` 默认值：`ring_capacity=1024`、`pool_total_bytes=8MB`、三级 slab `{4096,512,64}`、`algorithm=MPSC`、`backpressure=BLOCK`、`wait_policy`、`max_payload_bytes=64KB`。默认值仅适用于小规模单域配置，**生产部署必须按容器预算重算**（见下方算例）。`RingQos{backpressure, max_payload, wait_policy}` 已写入 Mpsc/Spsc/PubSub 三种段头，attach 侧按 version → capacity → layout_hash → backpressure → payload → wait 优先级判定；不兼容时返回 `kQosMismatch`（framework 侧错误码 18，业务层统一映射为 `TransportError`）。
+
+**池预算算例（生产配置）**：定义"并发档位"为同一 ring 上允许同时在途的 Chunk 数上限，按 1:1 保守等于 `ring_capacity`。server 容器 domain_id=2 的同域 Push-Pull 端点为 Gateway×2 + Logic×2 + Scenes×2 + DBAgent×2 + Router×2 = 10 个 ring；若沿用默认 `ring_capacity=1024`、`max_payload_bytes=64KB`，单 ring 即 64MB，10 个 ring 合计 640MB，加 20% 余量为 768MB，**超过容器 `shm_size: 512m`，默认值不可直接用于生产**。可行配置需同时收紧 payload 档位与 ring 深度：
+
+| 参数 | framework 默认值 | server 容器（512m） | battle 容器（256m） |
+|---|---|---|---|
+| `ring_capacity` | 1024 | 256 | 128 |
+| `max_payload_bytes` | 64KB | 4KB | 4KB |
+| slab 档位 | `{4096,512,64}` | `{4096,512,64}` | `{4096,512,64}` |
+| 同域 ring 数 | — | 10 | 6（Router×2 + DBAgent×2 + Battle×2） |
+| ring 预算合计 | 640MB | 256 × 4KB × 10 = 10MB | 128 × 4KB × 6 = 3MB |
+| slab 冗余系数 | — | 2（descriptor 与 payload 双份） | 2 |
+| 含 20% 余量的池上限 | — | 24MB → 取 **32MB** | 7.2MB → 取 **16MB** |
+
+超过 4KB 的载荷不进入同域 ring，改走框架 TCP 通道或业务侧分片；Pub-Sub 广播段按 ServiceId 使用独立池（`0x40000000 | ServiceId`），另行预算，不计入上表。`pool_total_bytes` 是按 domain_id 建的池上限，不是每个 Service 各一份。
+
+**真实约束不可美化**：pool 段按 **domain_id** 共享（`FrameworkDomain(domain_id)`，`fw_d<domain_id>_<service>` 使用同一池），ring 按 service 独立。同 domain_id 内所有进程的 pool 参数必须一致，启动期由 `ProbePool()` 比对，不一致则 FATAL；可独立调整的是每条链路的 `ring_capacity` 与等待策略，不是池容量。跨模式误配（一端 Push-Pull、一端 Pub-Sub）仍会落到两个互不相交的段上而静默零投递，此项为已知缺口，不宣称已闭环；整改方案（启动期 `ProbeChannelMode()` fail-fast）见 4.8。
+
+### 4.7 错误、背压与可观测性
+
+framework `ErrorCode` 不泄漏到业务层，统一映射为 `TransportError`（含 `kRouteNotFound`、`kPayloadTooLarge`、`kQueueFull`、`kPoolExhausted`、`kTimeout`、`kQosMismatch` 等）。每条通道使用有限容量；满载时依背压策略拒绝或阻塞并记录计数，不允许无界内存增长。关键指标按六维标签记录发送/接收数、P50/P95/P99、队列积压、丢弃/拒绝、request timeout、端点重建与样本持有时长，另有 Pub-Sub 专有的 `drop_count` / `overrun` / `reclaim` 与 `fw_io_thread_alive` 独立探活。
+
+### 4.8 能力边界与实现范围
+
+> 本节列出本项目当前实现范围与未覆盖能力。设计目标是：`ipc::framework` 提供本机 SHM 数据面，`common` 提供节点运行时与应用通信层；两者均为自研子集，不引入外部中间件运行时，也不宣称完整实现。
+
+| 能力 | 当前实现 | 边界 / 路线图 |
+|---|---|---|
+| 本机数据面 | `ShmTransport` + `Chunk` RAII + descriptor ring + slab | 边界仍有 Protobuf 编解码，非端到端免复制；`BLOCK` 背压不保证无等待 |
+| 服务发现 | etcd / CM 控制面 + 本机 FNV-1a 端名 | 不提供内建无代理发现；路线图：framework 内建端点公告 |
+| 服务类型 | Push-Pull 单播 + Pub-Sub 广播 + `AsyncRequestTracked` | 无独立长任务原语；跨模式误配未闭环（下详） |
+| 通道质量契约 | `QosConfig` 容量 / 等待策略 / 载荷上限 3 项 + 段头校验 | 维度有限，按业务需要逐步补齐 |
+| 节点运行时 | `INode` / `ITransport` / `MessageHandler` / `NodeLifecycle` | 单事件循环串行执行，尚未提供多线程可重入编排 |
+| 跨语言 | gRPC 预留接口（见 10.2） | 尚未形成统一跨语言通信契约 |
+
+**跨模式误配整改方案**：当前 Push-Pull / Pub-Sub 误配会落到两个互不相交的段并静默零投递（4.6）。整改方案是在 Service 创建与 attach 路径增加 `ProbeChannelMode()`，与现有 `ProbePool()` 同级：启动期比对收发两端 `ChannelMode` 与段名前缀，不匹配即返回 `kQosMismatch` 并 FATAL，不进入静默运行。**状态：方案已定义，代码尚未落地，当前版本仍需配置期人工保证两端模式一致。**
+
+**广播通道质量与业务兜底**：当前广播为尽力而为、易失，无订阅者返回成功并丢弃、不保留历史、不等待确认：
+
+| 参数 | 当前取值 | 说明 |
+|---|---|---|
+| 历史样本 | 不缓存 | 订阅者加入前发送的消息不可获取 |
+| 持久性 | 易失 | 订阅者加入前的消息不可获得 |
+| 可靠性 | 尽力而为 | 队列满按 `backpressure` 拒绝或阻塞，不做重传 |
+| 确认 | 无 | 广播不承担唯一目标确认 |
+
+需要状态型全服通知的业务不得只依赖广播：Global 的全服广播同时写入 Redis `global:state_snapshot:{version}`（7.2），订阅方错过广播后通过快照版本号追赶；新增广播类型必须在业务侧定义类似的持久兜底，否则禁止上线。
+
 ## 5. 服务发现与路由表分发
 
 服务发现由 `discovery_cfg.mode`（`localconf.pbtxt` 中的 `discovery.mode`）全局门控，两种模式写同一张本机 SHM 路由表，消费者侧完全一致（`RouteLookupByType` / `RouteLookupLeader`）：
@@ -587,7 +714,7 @@ CM（控制面，×4）
   └─ NotifyObservers(RouteTableChange{version})
          │
          ▼ TCP 通知
-各 Region 的 Router
+各 DomainId 的 Router
   ├─ 版本去重：notify_version > last_applied
   ├─ 增量更新 SHM（register/unregister/health_change）
   │   或全量重建 SHM（FullSync）
@@ -609,14 +736,19 @@ CM（控制面，×4）
 | `server_id` | uint32 | `PackageHead.src` | 服务唯一标识 |
 | `host` | string | `RouterRegister.host` | 服务监听地址 |
 | `port` | uint32 | `RouterRegister.port` | 服务监听端口 |
+| `ipc_backend` | string | `RouterRegister.ipc_backend` | IPC 后端标识，链路级能力协商用 |
+| `framework_epoch` | uint32 | `RouterRegister.framework_epoch` | framework ABI / 布局版本，能力协商用 |
+| `domain_id` | string | `RouterRegister.domain_id` | SHM 可见性边界标签，由 `EffectiveDomainId()` 计算；与部署域编号 `domain` 默认 1:1 对齐 |
 
 **CM 派生字段**（从 server_id 解码）：
 
 | 字段 | 推导方式 |
 |------|---------|
 | `server_type` | `(server_id >> 8) & 0xFF` |
-| `region` | `server_id >> 16` |
+| `domain` | `server_id >> 16`（部署域编号，与 SHM 可见性边界标签 `domain_id` 区分） |
 | `instance_id` | `server_id & 0xFF` |
+
+CM 将上述字段写入 Redis 与内存表，并经观察者通知下发给各 DomainId Router，最终落入 `RouteEntryShm` 的对应字段。
 
 ### 5.3 观察者协议
 
@@ -629,7 +761,7 @@ message RouteTableChange {
     uint32 server_type = 3;
     string host = 4;
     uint32 port = 5;
-    uint32 region = 6;
+    uint32 domain = 6;   // 部署域编号，与 RouteEntryShm 字段一致
     uint32 instance_id = 7;
     bool healthy = 8;
     uint64 version = 9;     // Redis 全局版本号（Router 去重用）
@@ -638,23 +770,40 @@ message RouteTableChange {
 
 ### 5.4 Router SHM 更新（奇偶协议）
 
-Router 收到通知后，通过奇偶协议保证 SHM 写入的原子性：
+Router 收到通知后，通过 `RouteTableShmWriter::BeginWrite()` / `EndWrite()` 保证 SHM 写入的原子性与多 writer 互斥。每 DomainId 的 2 个 Router 均可写同一张表，写操作先 CAS 抢占 `writer_pid`，再把偶数 `version` CAS 为奇数；`ApplyIncrementalUpdate` 只在持锁区间内改数据：
 
 ```cpp
-void ApplyIncrementalUpdate(const RouteEntryShm& entry, const std::string& event_type)
-{
-    uint64_t write_ver = header->version.load(acquire);
-    header->version.store(write_ver + 1, release);  // 奇数：写入中
-
-    if (event_type == "unregister") {
-        // swap-pop 删除条目
-    } else {  // register / health_change
-        // 新增或更新条目
+// src/common/cache/routetablewriter.cpp（伪代码，保留真实控制流与内存序）
+bool BeginWrite(RouteTableHeader* hdr) {
+    uint32_t self = getpid();
+    uint32_t owner = 0;
+    if (!hdr->writer_pid.compare_exchange_strong(owner, self)) {
+        if (ProcessIsAlive(owner)) return false;   // 另一 writer 正常持锁，退避重试
+        // owner 已崩溃：CAS 接管，避免永久停在脏区间
+        if (!hdr->writer_pid.compare_exchange_strong(owner, self)) return false;
     }
+    // 已持有 writer_pid；若 version 仍为偶数则 CAS 置奇（发布"写入中"）
+    uint64_t v = hdr->version.load(std::memory_order_acquire);
+    if ((v & 1) == 0) {
+        hdr->version.compare_exchange_strong(v, v + 1, std::memory_order_acq_rel);
+    }
+    // v 为奇数且 writer_pid 已被接管：视为原 writer 崩溃残留，继续写入
+    return true;
+}
 
-    header->version.store(write_ver + 2, release);  // 偶数：完成
+void ApplyIncrementalUpdate(RouteTableHeader* hdr, const RouteEntryShm& entry,
+                            const std::string& event_type) {
+    if (!BeginWrite(hdr)) { RetryLater(); return; }   // 竞争失败，退避重试
+    if (event_type == "unregister") {
+        // swap-pop 删除条目（持锁区间内）
+    } else {  // register / health_change
+        // 新增或更新条目（持锁区间内）
+    }
+    EndWrite(hdr);   // version.fetch_add(1, release) 变偶；writer_pid.store(0, release)
 }
 ```
+
+**内存序契约**：所有条目写入必须发生在奇数区间内；`EndWrite` 以 release 语义发布偶数 version，消费者以 acquire 读取（5.5），保证读到偶数版本时条目数据已经可见。奇数 version 仅表示"写入中"，消费者不得读取。
 
 **版本去重**：`notify_version <= last_applied` 时跳过，防止 4 个 CM 重复通知导致多次 SHM 更新。
 
@@ -716,7 +865,7 @@ RouterObserver::OnRouteTableFullSync:
   LeaseGrant(lease_ttl_sec) → PutIfAbsent(key, InstanceInfo, lease) → LeaseKeepAliveLoop
   宕机：lease 过期 → etcd 自动删除条目（无需显式注销）
   优雅退出：LeaseRevoke 主动摘除
-        │  key = <watch_prefix><region>/<server_type>/<index>（前缀默认以 / 结尾，
+        │  key = <watch_prefix><domain_id>/<server_type>/<instance_id>（前缀默认以 / 结尾，
         │      如 /nimbus/discovery/instances/2/5/0）
         ▼
 etcd（权威存储，按 watch_prefix 隔离）
@@ -744,7 +893,7 @@ SHM 路由表（奇偶协议写入，消费者乐观锁读取，与 CM 模式一
 | `EtcdRouteInformer` | Router 侧事件源：自有线程循环，GetPrefix 全量快照 + Watch 增量事件 → Reconcile → 写 SHM |
 | `IEtcdSource` | 抽象事件源接口，生产实现（gRPC 真实 etcd）与测试 Fake 可替换 |
 | `RouteReconciler` | 静态拓扑 × 在线实例 → 路由条目展开（etcd 与拓扑取交集） |
-| `InstanceInfo` | 实例注册条目结构（region/type/index/name/pod_ip/ready/version），key 编解码 |
+| `InstanceInfo` | 实例注册条目结构（domain_id/type/instance_id/name/pod_ip/ready/version），key 编解码 |
 
 `ServiceBase::InitCMTransport()` 读 `discovery_cfg.mode=="etcd"` 时创建 `EtcdRegistrar` 并跳过 CM transport、改读本机 Router SHM 路由表；Router 侧 `etcd_mode_=(mode=="etcd")` 决定走 `EtcdRouteInformer` 还是 `RouterObserver`。
 
@@ -762,7 +911,7 @@ sequenceDiagram
     participant MySQL
 
     Client->>Login: HTTP /login (user/password or OAuth code)
-    Login->>DBAgent: LocalTransport SHM → RPC 查询账号
+    Login->>DBAgent: FrameworkTransport SHM → RPC 查询账号
     DBAgent->>MySQL: SELECT user_accounts
     MySQL-->>DBAgent: account row
     alt 账号存在 + 密码匹配
@@ -795,47 +944,47 @@ sequenceDiagram
 sequenceDiagram
     participant Client
     participant Gateway
-    participant LocalTransport
+    participant FT as FrameworkTransport
     participant Logic
     participant Redis
     participant MySQL
 
     Client->>Gateway: TCP/WebSocket + cmd=XXXXX + body
     Gateway->>Gateway: ClientAccess 收包，校验 session token
-    Gateway->>LocalTransport: OnPackage → node_.GetHandler().OnMessage()
-    LocalTransport->>LogicHandler: 分发到 cmd=XXXXX callback
-    LogicHandler->>Redis: GET/SET 玩家热数据
+    Gateway->>FT: OnPackage → node_.GetHandler().OnMessage()
+    FT->>Logic: 分发到 cmd=XXXXX callback
+    Logic->>Redis: GET/SET 玩家热数据
     alt 需要持久化
-        LogicHandler->>LocalTransport: SendToType(kServerTypeDBAgent, ...)
-        LocalTransport->>DBAgent: SHM 直连
+        Logic->>FT: SendToType(kServerTypeDBAgent, ...)
+        FT->>FT: ResolveDstByType → TransportSelector 同域 → ShmTransport
+        FT->>DBAgent: SHM 直投 svc_dbagent
         DBAgent->>MySQL: UPDATE/INSERT
     end
-    LogicHandler->>LocalTransport: CompositeTransport.Send → IsSameRegion=true → local_.Send
-    LocalTransport->>Gateway: SHM 直连
-    Gateway->>Gateway: GatewayHandler 下行处理
+    Logic->>FT: Send → 同域 SHM 回投 Gateway
+    FT->>Gateway: SHM 直投 svc_gateway
+    Gateway->>Gateway: GatewayHandler 下行处理 → SendToClient
     Gateway->>Client: TCP/WebSocket 下发
 ```
 
-### 6.3 跨 Region 通信流程
+### 6.3 跨 DomainId 通信流程
 
 ```mermaid
 sequenceDiagram
-    participant SvcA as Gateway (Region A)
-    participant CTA as CompositeTransport(A)
-    participant RTA as LocalTransport(A)
+    participant SvcA as Gateway (DomainId A)
+    participant FTA as FrameworkTransport(A)
     participant RouterA as Router-A
     participant RouterB as Router-B
-    participant SvcB as Logic (Region B)
+    participant FTB as FrameworkTransport(B)
+    participant SvcB as Logic (DomainId B)
 
-    SvcA->>CTA: Send(cmd, uid, dst_server_id_B, body)
-    CTA->>CTA: IsSameRegion(server_id_A, dst_B) → false
-    CTA->>RTA: local_.Send(...)
-    RTA->>RTA: DoSend: dst_region != my_region → 投本机 Router
-    RTA->>RouterA: SHM 投递（dst 保留为 server_id_B）
-    RouterA->>RouterA: 解析 dst，TCP 转发到目标 region Router
-    RouterA->>RouterB: TCP 转发
-    RouterB->>RouterB: CompositeTransport.Forward → IsSameRegion → LocalTransport
-    RouterB->>SvcB: SHM 直投 Logic pull 队列
+    SvcA->>FTA: Send(cmd, uid, dst_server_id_B, body)
+    FTA->>FTA: TransportSelector kAuto: route.domain_id != effective_domain_id_
+    FTA->>FTA: DoSend 投递目标换为 RouteLookupLocalRouter()
+    FTA->>RouterA: 本地 SHM 投递（内层 dst 保留 server_id_B）
+    RouterA->>RouterA: 解析 dst → LookupRouterByDomain(B)
+    RouterA->>RouterB: framework TcpTransport 转发
+    RouterB->>FTB: 解析内层 dst → 同域 SHM
+    FTB->>SvcB: SHM 直投 svc_logic_B
     SvcB->>SvcB: OnPackage → Handler.OnMessage → cmd callback
 ```
 
@@ -849,7 +998,7 @@ sequenceDiagram
     participant Router as Router(本容器)
     participant Consumer as 消费者(Logic/Scenes等)
 
-    Svc->>CM: TCP 注册 RouterRegister{host, port}
+    Svc->>CM: FrameworkCMTransport TCP 注册 RouterRegister{server_id, ipc_backend, framework_epoch, domain_id}
     CM->>CM: clients_[server_id] = entry
     CM->>Redis: HSetRouteEntry(server_id, json)
     CM->>Redis: IncrRouteVersion → version=1024
@@ -876,7 +1025,7 @@ sequenceDiagram
     participant BattleEngine
 
     Client->>Gateway: CS_StartBattle
-    Gateway->>Logic: LocalTransport SHM
+    Gateway->>Logic: FrameworkTransport SHM
     Logic->>Global: SendToType(GLOBAL, SS_MATCH_REQUEST)
     Note over Global: RouteLookupLeader 选 Global Leader
     Global->>Global: HandleMatchRequestImpl<br/>查询 battle_server_id<br/>记录 pending_matches_[uid]
@@ -944,11 +1093,11 @@ sequenceDiagram
 
 ### 7.3 共享内存与路由表
 
-- 同机业务消息由 iceoryx2 管理的 Service、Publisher/Subscriber、Client/Server 和共享内存样本承载；每条通道的容量、样本尺寸和端点数由服务配置定义
-- 路由表 SHM：`nimbus_route_table_r{region}`（256KB，`src/common/shm/routetable.h` 的 `RouteTableShmName(region)`；由各 Region Router 创建，同容器业务进程只读；Router 重启时 `open_or_create` 保留既有段、校验失败才删除重建，已 attach 进程不中断）
-- iceoryx2 runtime root 与 `/dev/shm` 容量按部署配置统一管理；应用不创建自研消息队列段
-- 生产 Docker Compose 设置 `shm_size: 512m`，Battle 容器 `shm_size: 256m`
-- **一个容器 = 一台主机**：同机通信节点共享受限 IPC namespace 与 iceoryx2 runtime；跨机不共享 SHM
+- 同机业务消息由 `ipc::framework` 的 `ShmTransport` → `ShmQueueBase` → `ShmQueue<DescriptorRing>` 承载；Push-Pull 端点 `svc_<server_id>`（段名 `fw_d<domain_id>_<service>`），Pub-Sub 端点 `bcast_<domain_id>_<server_type>`（段名 `d<domain_id>_<service>`）；ring 容量与 payload 上限由 `QosConfig` 定义
+- 路由表 SHM：`nimbus_route_table_d<domain_id>`（`src/common/cache/routetable.h` 的 `RouteTableShmName(domain_id)`；256 条上限；由各 DomainId Router 创建，同容器业务进程只读；Router 重启时 `open_or_create` 保留既有段，`magic + layout_version` 校验失败才删除重建，已 attach 进程不中断）
+- 共享内存池按用途隔离：Push-Pull 池 domain_id `0x80000000 | domain_id`（同域所有 Service 共用一个池），Pub-Sub 池 domain_id `0x40000000 | ServiceId`（段名 `d<domain_id>_<service>`）；同池内容量参数必须一致
+- 生产 Docker Compose 设置 `shm_size: 512m`，Battle 容器 `shm_size: 256m`；具体 `ring_capacity` / `max_payload_bytes` / `pool_total_bytes` 取值按 4.6 的池预算算例配置，不得沿用 framework 默认值。
+- **一个容器 = 一台主机**：同机通信节点共享受限 IPC namespace 与相同的 domain_id 配置；跨机不共享 SHM，一律经 Router/TCP
 
 ---
 
@@ -970,27 +1119,31 @@ public:
     constexpr uint32_t server_id() const { return server_id_; }
     boost::asio::io_context& io_context() { return io_context_; }
 
-    // SHM 路由表查询
+    // SHM 路由表查询（不可用时返回 0，无静态配置兜底）
     virtual uint32_t RouteLookupByType(uint32_t server_type) const { return 0; }
     virtual uint32_t RouteLookupLocalRouter() const { return 0; }
     virtual uint32_t RouteLookupLeader(uint32_t server_type) const { return 0; }
+    virtual uint32_t RouteLookupPreferred(uint32_t server_type, uint64_t uid) const { return 0; }
+    virtual bool RouteIsHealthy(uint32_t server_id) const { return false; }
+    virtual uint32_t RouteLookupOwner(uint32_t server_type, uint32_t shard_index) const { return 0; }
 };
 ```
 
 好处：
-- CompositeTransport / LocalTransport / RemoteTransport / MessageHandler 全部通过 `node_` 拿到 server_id、io_context、handler，**消除所有重复状态**
-- 业务 Service（GatewayService / BattleService / LoginService ...）只需在 `Init()` 中创建 transport_ + handler_ 并双向注入
+- `FrameworkTransport` / `MessageHandler` 全部通过 `node_` 拿到 server_id、io_context、handler 与路由查询，**消除所有重复状态**
+- 业务 Service（GatewayService / BattleService / LoginService ...）只需在 `Init()` 中通过 `MakeFrameworkTransport` 创建 transport_ + handler_ 并双向注入
 - Router 作为集群转发面，同样纳入 ServiceBase 体系
 
-### 8.2 ITransport —— Facade + Strategy + Composite
+### 8.2 ITransport —— Facade + Strategy + Adapter
 
 | 模式 | 体现代码 |
 |------|---------|
-| Facade | `CompositeTransport` 提供 `Send / SendToType / Broadcast / Forward / AsyncRequest` 统一接口 |
-| Strategy | IsSameRegion 运行时决定走 LocalTransport（SHM）还是 RemoteTransport（TCP→Router） |
-| Composite | CompositeTransport 内含 local_ 和 remote_ 两个 ITransport 成员，对调用者透明 |
+| Facade | `ITransport` 提供 `Send / SendToType / Broadcast / AsyncRequest / AsyncRequestTracked / OnPackage / SendToClient / QuiesceIngress` 统一接口；Sink 便捷方法提供默认实现 |
+| Strategy | `TransportSelector` 依 `RouteEntry.domain_id` 与 `effective_domain_id_` 在 `kLocalShm` / `kNetwork` 间决策，对业务透明 |
+| Adapter | `FrameworkTransport` 把 framework 的 `Node / Service / Chunk / ErrorCode` 适配为业务侧 Protobuf 包与 `TransportError` |
+| Factory | `MakeFrameworkTransport` / `MakeFrameworkCMTransport` 是唯一构造入口，无 backend 回落分支 |
 
-CompositeTransport 的 Forward 路由决策是核心设计点。
+选路决策下移到 `FrameworkTransport::DoSend()`：业务进程跨域时投本机 Router，Router 侧按目标 domain_id 走 TCP；`ServiceBase::ResolveDstByType()` 负责 GLOBAL Leader、LOGIC owner 等类型级目标解析。
 
 ### 8.3 IMessageHandler —— 6 步流水线 + 注册表
 
@@ -1025,20 +1178,21 @@ MessageHandler::OnMessage 内部 6 步流水线：
 | `RedisWrapSingle` | Redis 连接池（redis-plus-plus） |
 | `LogManageSingle` | glog 初始化 |
 
-### 8.5 Adapter —— RemoteTransport 封装 RpcClient
+### 8.5 Adapter —— FrameworkTransport 封装 ipc::framework
 
-RemoteTransport 作为底层 TCP 连接（`RpcClient`）和 `ITransport` 接口之间的 Adapter，暴露统一接口，让业务代码无需感知底层是 SHM 还是 TCP。
+`FrameworkTransport` 是 framework 与 `ITransport` 之间的 Adapter：持有进程级 `fw::Node`，按 `svc_<server_id>` / `bcast_<domain_id>_<type>` 创建 `Service` 与端点，把 framework 的 `Chunk`、`FrameHeader`、`ErrorCode` 转换为业务侧 Protobuf 包与 `TransportError`。控制面的 `FrameworkCMTransport` 同样以 framework `TcpTransport` 适配 CM 注册/心跳。
 
-`RemoteTransport` **不再继承 `ConnectionPool`**，而是内部持有 `RpcClient` 列表（`RpcClient` 继承 `ipc::net::TcpClient`），按目标 region 维护连接映射（`router_by_region_`）。`RpcClient` 负责单连接的 RPC 匹配、超时、断连清理；未匹配的转发包通过 `OnUnhandledPackage` 桥接到 `RemoteTransport::OnPackage`，最终经 `node_.GetHandler()` 分发。RemoteTransport 将 `Send`/`Forward` 调用按 `dst_region` 路由到对应的 `RpcClient` 连接发送。
+RPC 状态机由 adapter 维护：`Sending → Waiting → {Delivered, Failed, Timeout, Canceled}`；`request_id` 进程内单调递增并混入 pid，超时默认 3s，取消与超时均以空回调通知一次，迟到回复直接丢弃。adapter 不向 Handler 暴露任何 framework 类型。
 
 ### 8.6 Bridge —— Service（GatewayService / BattleService / LoginService / PaymentService）
 
-`ServiceBase` 作为所有业务 Service 的基类，只提供通用基础设施：
+`ServiceBase` 作为所有业务 Service 的基类，提供通用基础设施：
 
-- **控制面传输**（`cm_transport_`）：`InitCMTransport()` 在 `discovery.mode=cm` 时创建 `RemoteTransport`（`ClusterManager` 模式）负责向 CM 注册、TCP 层心跳保活；`discovery.mode=etcd` 时改为创建 `etcd_registrar_`（`EtcdRegistrar` lease 自注册），跳过 CM transport、直读本机 SHM 路由表；
-- **SHM 路由表查询**：`RouteLookupByType()` / `RouteLookupLeader()` 等，只读访问同容器 Router 维护的共享内存路由表。
+- **控制面传输**（`cm_transport_`）：`InitCMTransport()` 在 `discovery.mode=cm` 时创建 `FrameworkCMTransport`（framework `TcpTransport`）负责向 CM 注册与心跳；`discovery.mode=etcd` 时改为创建 `etcd_registrar_`（`EtcdRegistrar` lease 自注册），跳过 CM transport、直读本机 SHM 路由表；
+- **SHM 路由表查询**：`RouteLookupByType()` / `RouteLookupLeader()` / `RouteLookupOwner()` 等，只读访问同容器 Router 维护的共享内存路由表；
+- **生命周期**：持有 `NodeLifecycle`，注册 Configure / Activate / Quiesce / Drain / Cleanup 钩子，ready 变化由 `EtcdRegistrar::SetReady` 外发（CM 模式为 no-op），`Drain` 以 `InFlightCount()` 判断在途归零。
 
-各业务 Service（如 `GatewayService`、`LogicService`）继承 `ServiceBase` 后，在自身的 `Init()` 中**自行创建业务传输层**（如 `CompositeTransport` = `LocalTransport` + `RemoteTransport`），并装配 `IMessageHandler`。`ServiceBase` 不持有通用 `transport_`，业务通信行为由子类自行决定。Service 层作为 **Bridge**：连接"业务层"和"通信基础设施层"，双方独立演进。
+各业务 Service 继承 `ServiceBase` 后，在自身 `Init()` 中通过 `MakeFrameworkTransport(*this)` 创建数据面 transport 并装配 `IMessageHandler`。Service 层作为 **Bridge**：连接"业务层"和"通信基础设施层"，双方独立演进。
 
 ---
 
@@ -1052,14 +1206,14 @@ RemoteTransport 作为底层 TCP 连接（`RpcClient`）和 `ITransport` 接口�
 | `docker/container/db/mysql/docker-compose.yml` | 独立 MySQL（生产） |
 | `docker/container/etcd/docker-compose.yml` | **etcd ×3**（发现后端，`discovery.mode=etcd`） |
 | `docker/clustermanager/docker-compose.yml` | **ClusterManager ×4**（CM 模式控制面） |
-| `docker/global/docker-compose.yml` | **Global ×2 + Router ×2**（region 3，匹配、队列、协调） |
-| `docker/login/docker-compose.yml` | **Login ×2 + Router ×2 + DBAgent ×2**（region 1） |
-| `docker/server/docker-compose.yml` | **DBAgent×2 + Gateway×2 + Scenes×2 + Logic×2 + Router ×2**（region 2） |
-| `docker/battle/docker-compose.yml` | **DBAgent×2 + Battle×2 + Router ×2**（region 4） |
-| `docker/payment/docker-compose.yml` | **Payment ×2 + Router ×2 + DBAgent**（region 6，宿主映射 `30061:16001` 作为公网回调入口） |
+| `docker/global/docker-compose.yml` | **Global ×2 + Router ×2**（domain_id 3，匹配、队列、协调） |
+| `docker/login/docker-compose.yml` | **Login ×2 + Router ×2 + DBAgent ×2**（domain_id 1） |
+| `docker/server/docker-compose.yml` | **DBAgent×2 + Gateway×2 + Scenes×2 + Logic×2 + Router ×2**（domain_id 2） |
+| `docker/battle/docker-compose.yml` | **DBAgent×2 + Battle×2 + Router ×2**（domain_id 4） |
+| `docker/payment/docker-compose.yml` | **Payment ×2 + Router ×2 + DBAgent**（domain_id 6，宿主映射 `30061:16001` 作为公网回调入口） |
 | `docker/container/haproxy/docker-compose.yml` | HAProxy 前置 |
 
-> 部署模型为「一个容器 = 一台主机（一个 region）」，业务容器各自带 Router、独立 IPC namespace；`NEVER use ipc: host`。生产 binary 由 `docker/builder/` 构建镜像（`NIMBUS_IMAGE`）发布到 GHCR，业务容器以 `command: start_<svc>.sh` 拉起。
+> 部署模型为「一个容器 = 一台主机（一个 domain_id）」，业务容器各自带 Router、独立 IPC namespace；`NEVER use ipc: host`。生产 binary 由 `docker/builder/` 构建镜像（`NIMBUS_IMAGE`）发布到 GHCR，业务容器以 `command: start_<svc>.sh` 拉起。
 
 ### 9.2 启动顺序（生产）
 
@@ -1067,14 +1221,14 @@ RemoteTransport 作为底层 TCP 连接（`RpcClient`）和 `ITransport` 接口�
 
 1. **Redis → MySQL → etcd**（基础依赖，各自依赖 `healthy` check；etcd 是 etcd 发现后端）
 2. **ClusterManager**（CM 模式控制面；etcd 模式下仅保留、发现由 etcd 承担）
-3. **Global**（region 3，转发面 Router 先于业务建 SHM 路由表）
-4. **Login**（region 1）
-5. **Server**（region 2，DBAgent 必须先于 Gateway/Scenes/Logic 启动，避免 SHM Pool 竞争）
-6. **Battle**（region 4，DBAgent 同样先启动）
-7. **Payment**（region 6，订单/回调）
+3. **Global**（domain_id 3，转发面 Router 先于业务建 SHM 路由表）
+4. **Login**（domain_id 1）
+5. **Server**（domain_id 2，DBAgent 必须先于 Gateway/Scenes/Logic 启动，避免 SHM Pool 竞争）
+6. **Battle**（domain_id 4，DBAgent 同样先启动）
+7. **Payment**（domain_id 6，订单/回调）
 8. **HAProxy**（最后，前置负载均衡）
 
-> region 0（clustermanager）不部署 Router（`topology.pbtxt` 注释明确）；dbagent 须先于同 region 业务启动，避免 SHM Pool 竞争。
+> domain_id 0（clustermanager）不部署 Router（`topology.pbtxt` 注释明确）；dbagent 须先于同 domain_id 业务启动，避免 SHM Pool 竞争。
 
 ### 9.3 开发 vs 生产
 
@@ -1089,60 +1243,65 @@ RemoteTransport 作为底层 TCP 连接（`RpcClient`）和 `ITransport` 接口�
 
 ### 9.4 关键部署约束
 
-- 每个 Region 对应一个主机部署故障域；同机通信节点共享受限的 IPC namespace 和一致的 iceoryx2 runtime 配置。
-- iceoryx2 仅用于同机进程通信；跨 Region 一律经 Router/TCP，不共享 SHM 地址或句柄。
-- `/dev/shm` 容量覆盖所有通道样本池预算，并预留 20% 余量；容器和 Pod 的 shm 配置不得低于该值。
+- 每个 DomainId 对应一个主机部署故障域；同机通信节点共享受限的 IPC namespace，且 `EffectiveDomain` 必须与 domain_id 一致（默认取 domain_id，仅 `NIMBUS_IPC_FRAMEWORK_DOMAIN_ID` 可显式覆盖；跨容器部署必须显式配置唯一 domain_id）。
+- `ipc::framework` 的 SHM 仅用于同域进程通信；跨 DomainId 一律经 Router/TCP，不共享 SHM 地址或句柄。
+- `/dev/shm` 容量覆盖同 domain_id 共享池预算，并预留 20% 余量；容器和 Pod 的 shm 配置不得低于该值。
 - 配置 startup、readiness、liveness 探针；readiness 仅在节点 Active、Service/端点就绪且依赖满足后成功。
-- 优雅终止先撤销 ready 并停止接收新请求，再有界 drain、释放 iceoryx2 资源并撤销服务发现注册。
-- `region` 字段标识部署故障域：region=0 为 CM；region=1 为 login；region=2 为 server；region=3 为 global；region=4 为 battle；region=6 为 payment；region=5、7 等用于扩展部署。
-- Server ID 编码：`(region << 16) | (type << 8) | index`，不同 Region 的实例标识互不冲突。
+- 优雅终止先撤销 ready 并停止接收新请求，再在 deadline 内 drain（`QuiesceIngress` + `InFlightCount`）、关闭 framework Service/端点并撤销服务发现注册。
+- `domain_id` 字段标识部署故障域：domain_id=0 为 CM；domain_id=1 为 login；domain_id=2 为 server；domain_id=3 为 global；domain_id=4 为 battle；domain_id=6 为 payment；domain_id=5、7 等用于扩展部署。
+- Server ID 编码：`(domain_id << 16) | (type << 8) | instance_id`，不同 DomainId 的实例标识互不冲突。
+
+---
+
 ## 10. 节点运行模型与通信契约
 
-NimbusCluster 以节点自治、显式通信契约、发现与数据面分离、托管生命周期和可组合部署为设计原则。节点 API 使用 C++17、Boost.Asio 与 Protobuf；本机共享内存由 iceoryx2 承载，跨 Region 由 TCP Router 承载。
+NimbusCluster 以节点自治、显式通信契约、发现与数据面分离、托管生命周期和可组合部署为设计原则。节点 API 使用 C++17、Boost.Asio 与 Protobuf；本机共享内存由自研 `ipc::framework` 承载，跨 DomainId 由 framework TCP Router 承载。
 
 ### 10.1 分层逻辑
 
 | 层级 | 组件 | 职责与边界 |
 |---|---|---|
 | 接入层 | HAProxy、Gateway、Login、Payment HTTP | 终止外部 TCP/WebSocket/HTTP，完成认证、连接管理和外部回调；不直接访问业务数据库 |
-| 节点运行时层 | `NodeContext`、Lifecycle、Health | 管理节点身份、配置、资源、激活/停用、readiness 和有序关闭；不承载业务路由规则 |
-| 应用通信层 | `INode`、`ITransport`、`MessageHandler` | 以统一接口表达单播、请求响应与事件；完成 cmd 分发、request_id 匹配、反序列化及业务处理 |
-| 本机数据面 | `Iceoryx2Transport`、iceoryx2 Node/Service/Publisher/Subscriber/Client/Server | 进程间同 Region 共享内存通信；固定布局消息直接在 loan sample 中构造并发送 |
-| 跨 Region 数据面 | `RemoteTransport`、Router、TCP | 将目标 Region 外的请求经本机 Router 转发到目标 Router；不将 SHM 对象跨机传输 |
-| 控制面 | etcd 或 ClusterManager、RouteReconciler、路由快照 | 节点注册、租约/心跳、健康状态、拓扑匹配和路由更新；控制面不进入消息热路径 |
+| 节点运行时层 | `NodeContext`、`NodeLifecycle`、`HealthState` | 管理节点身份、配置、资源、激活/停用、readiness 和有序关闭；不承载业务路由规则 |
+| 应用通信层 | `INode`、`ITransport`、`MessageHandler` | 以统一接口表达单播、广播与请求响应；完成 cmd 分发、request_id 匹配、反序列化及业务处理 |
+| 本机数据面 | `FrameworkTransport` → `ipc::framework` 的 `ShmTransport / Service / Publisher / Subscriber / BroadcastPublisher / Chunk` | 同域 SHM Push-Pull 直投 `svc_<server_id>`；Pub-Sub 广播 `bcast_<domain_id>_<server_type>` 限本 domain_id |
+| 跨 DomainId 数据面 | `TransportSelector`、Router、framework `TcpTransport` | 业务进程 SHM 投本机 Router，Router 转发到目标 DomainId Router；不将 SHM 对象跨机传输 |
+| 控制面 | etcd 或 ClusterManager、`FrameworkCMTransport`、`RouteReconciler`、路由快照 | 节点注册、租约/心跳、健康状态、拓扑匹配和路由更新；控制面不进入消息热路径 |
 | 数据持久层 | Redis、DBAgent、MySQL | Redis 提供缓存/会话/排行榜；业务通过 DBAgent 访问 MySQL |
-| 部署与可观测层 | Docker、Kubernetes、日志/指标/追踪 | 声明 Region、服务副本、资源限制、探针、终止期限及运行指标 |
+| 部署与可观测层 | Docker、Kubernetes、日志/指标/追踪 | 声明 DomainId、服务副本、资源限制、探针、终止期限及六维链路指标 |
 
 ### 10.2 节点模型与通信语义
 
-每个可执行服务是一个独立节点，身份由 `service_type + region + instance_id` 唯一确定。节点有稳定逻辑服务名与运行时地址；容器/PID/IP 不作为持久身份。Router 是 Region 数据转发节点，ClusterManager 是 CM 发现模式下的控制面节点，其余服务按业务职责运行。
+每个可执行服务是一个独立节点，身份由 `service_type + domain_id + instance_id` 唯一确定。节点有稳定逻辑服务名与运行时地址；容器/PID/IP 不作为持久身份。Router 是 DomainId 数据转发节点，ClusterManager 是 CM 发现模式下的控制面节点，其余服务按业务职责运行。
 
 | 语义 | Nimbus 接口与承载 | 交付约束 |
 |---|---|---|---|
-| 单向业务事件 | `ITransport::Publish` → iceoryx2 Publish-Subscribe；跨 Region 通过 Router/TCP 事件信封 | 定义 topic、消息类型/版本、队列容量、历史深度、可靠性、慢订阅者处理方式；不用于需要唯一目标确认的命令 |
-| 定向命令/查询 | `ITransport::Request` → iceoryx2 Request-Response Client/Server；跨 Region 通过 Router/TCP RPC 信封 | request_id、deadline、取消、错误码和幂等键是协议字段；响应匹配由 transport 管理 |
-| 长任务 | `ITransport::StartTask/CancelTask/TaskStatus`，由 request/response 与事件组合 | 必须提供任务 ID、进度/结果、取消语义和超时；当前战斗/匹配业务按业务协议实现，不虚构独立消息中间件 |
-| 控制信号 | iceoryx2 Event，或本机运行时事件通知 | Event 只唤醒/提示状态变化，可靠业务数据仍从数据通道读取；不得把有限通知队列当作持久事件日志 |
+| 单向业务事件 | `ITransport::Broadcast` / `SendToType` → `bcast_<domain_id>_<type>` Pub-Sub 或 `svc_<server_id>` Push-Pull | 限本 domain_id 广播；不用于需要唯一目标确认的命令；慢订阅者按 ring 容量与背压策略处理 |
+| 定向命令/查询 | `ITransport::Send` / `SendToType` / `AsyncRequest` / `AsyncRequestTracked` → `svc_<server_id>`；跨 DomainId 经 Router/TCP envelope | `request_id`、deadline、取消、错误码和幂等键由业务协议/adapter 管理；重复或迟到回复直接丢弃 |
+| 长任务 | 由上述请求响应与广播组合实现，无独立传输原语 | 必须提供任务 ID、进度/结果、取消语义和超时；当前战斗/匹配按业务协议实现，不虚构独立消息中间件 |
+| 控制信号 | `FrameworkCMTransport` 的注册/ACK/心跳；控制面不进入业务数据热路径 | 注册 ACK 指数退避重试；心跳超时由 `ipc::net` 判定；不把控制消息当作持久事件日志 |
 
-通道描述符统一声明：`reliability`、`history/depth`、`deadline`、`lifespan`、`durability`、`max_payload` 和 `overflow_policy`。iceoryx2 实际可配置能力以固定版本 API 为准；未被底层直接支持的策略由 Nimbus adapter 校验并实施，不能静默降级。QoS 与 service name、消息类型和 schema version 共同参与端点兼容判断。
+**跨语言接入边界**：Logic / Scenes / Battle 的 gRPC 接口（`battlerpc.proto` 等）是**业务侧入口**，不绕过 `ITransport` 直连内部数据面。外部 Python / Go 调用进入 gRPC Server 后，由对应 Service 的适配层构造 `Package` 并调用 `ITransport::Send` / `AsyncRequestTracked`，后续 SHM / TCP 选路与内部节点完全一致；跨语言调用方不感知 `Chunk` / `QosConfig` / framework 段名，响应由 pending 回调映射回 gRPC 状态。该适配层目前为接口预留、尚未实现，不得在文档中视为已可用的跨语言数据面。
+
+QoS 契约由 `QosConfig`（`ring_capacity` / `wait_policy` / `backpressure` / `max_payload_bytes`）与段头 `RingQos` 共同表达，attach 时逐项比对；`ipc_backend` / `framework_epoch` / `domain_id` 参与能力协商，未知能力拒绝投递。未被 framework 直接支持的策略由 adapter 在配置期校验并实施，不静默降级。
 
 ### 10.3 生命周期管理
 
-节点生命周期状态固定为：
+节点生命周期由自研 `NodeLifecycle`（`src/common/lifecycle/nodelifecycle.h`）管理，状态流固定为：
 
 ```text
 Unconfigured → Inactive → Active → Finalized
        └──────────────→ ErrorProcessing → Finalized
 ```
 
-- `Configure`：读取并校验配置、节点身份、schema/ABI 版本；初始化日志、指标和运行时 Node。
-- `Activate`：打开 iceoryx2 Service/端点，初始化 Handler 和 Router 路由视图；控制面注册为 not-ready，业务依赖就绪后置 ready 并进入 Active。
-- `Deactivate`：先撤销 ready 并停止接收新业务，再在 deadline 内 drain 在途请求；向外部观察者报告 draining。
-- `Cleanup`：关闭端点和 Service，释放 Node、线程、连接和配置资源；重复调用安全。
+- `Configure`：读取并校验配置、节点身份及链路能力；初始化日志、指标和 framework Node。
+- `Activate`：创建 `svc_<server_id>` / `bcast_<domain_id>_<type>` Service 与端点，初始化 Handler 和 Router 路由视图；控制面注册为 not-ready，业务依赖就绪后置 ready 并进入 Active。
+- `Deactivate`：先撤销 ready 并停止接收新业务，再在 deadline 内调用 `Drain`（`QuiesceIngress` + `InFlightCount`）等待在途请求归零。
+- `Cleanup`：关闭端点和 Service，释放 Node、线程、连接和配置资源；按资源获取逆序回滚，重复调用安全。
 - `Shutdown`：撤销 etcd lease 或 CM 注册，完成进程级退出。
 - `ErrorProcessing`：记录失败阶段与错误码，按资源获取的逆序回滚；不发布 ready 状态。
 
-Readiness 表示节点可接收业务；Liveness 表示进程/event loop 仍能推进。健康探针不以 TCP 端口可连接替代业务 readiness。etcd lease 失效或 CM 心跳超时后，Router 将节点从可用路由集中摘除。
+`ServiceBase` 注册了 `SetReadyPublisher`（etcd 模式刷新 `EtcdRegistrar::SetReady`，CM 模式 no-op）、`SetDrainHook` 与 `SetQuiesceHook`。`HealthState` 把 Readiness（可接收业务）与 Liveness（event loop 最近 tick 仍在推进）分离；健康探针不以 TCP 端口可连接替代业务 readiness。etcd lease 失效或 CM 心跳超时后，Router 将节点从可用路由集中摘除。
 
 ### 10.4 服务发现与交互关系
 
@@ -1150,63 +1309,80 @@ Readiness 表示节点可接收业务；Liveness 表示进程/event loop 仍能�
 sequenceDiagram
     participant N as 业务 Node
     participant D as etcd / ClusterManager
-    participant R as Region Router
-    participant I as iceoryx2 Service Registry
-    participant P as 本机 Publisher/Client
-    participant S as 目标 Subscriber/Server
-    N->>I: 创建或打开本机 Service/端点
-    N->>D: 注册身份、能力、schema 版本、not-ready
+    participant R as DomainId Router
+    participant I as 本机 framework Service/端点
+    participant P as 本机 Publisher
+    participant S as 目标 Subscriber
+    N->>I: 创建或打开 svc_/bcast_ Service 与端点
+    N->>D: 注册身份、backend/epoch/domain_id、not-ready
     N->>N: Activate 并检查传输/业务依赖
     N->>D: 标记 ready
     D-->>R: 注册/健康变更
-    R->>R: Reconcile 拓扑与健康实例，更新路由快照
-    P->>S: 同 Region 共享内存发送 loan sample
-    P->>R: 跨 Region 请求封装后发送
-    R-->>S: TCP 转发至目标 Region Router/节点
+    R->>R: Reconcile 拓扑与健康实例，更新 SHM 路由快照
+    P->>S: 同域 SHM 直投 svc_server_id
+    P->>R: 跨域请求改投本机 Router
+    R-->>S: framework TCP 转发至目标 DomainId Router/节点
 ```
 
-iceoryx2 Service Registry 负责本机端点发现；etcd/CM 负责集群节点发现和 Region 路由。两种发现域职责不同，不互相替代。Service identity 由逻辑 service name、消息类型、schema version 和 Region namespace 构成；使用唯一的 `nimbus/<env>/<region>/<service>/<pattern>/<schema>` 命名空间。动态端点发现不改变业务节点身份，也不用于跨 Region 网络寻址。
+framework 的 `MakeServiceId`（FNV-1a 32 位）把逻辑端点名映射为本机 Service；端点按 `svc_<server_id>` / `bcast_<domain_id>_<server_type>` 命名，段名 `fw_d<domain_id>_<service>` / `d<domain_id>_<service>`。这是一种**本机端点约定**，不是全局发现中心；etcd/CM 负责集群节点发现与 DomainId 路由。两种发现域职责不同，不互相替代，也不用于跨 DomainId 网络寻址。
 
-### 10.5 iceoryx2 核心组件与 API 适配
+### 10.5 ipc::framework 核心组件与 API 适配
 
-`Iceoryx2Transport` 是 `ITransport` 的本机实现，封装 iceoryx2 C++ binding，不向业务 Handler 暴露第三方类型。节点内一个 iceoryx2 Node 持有多个 Service 句柄；服务实例按消息契约创建 Publisher/Subscriber 或 Client/Server。发布和接收使用 RAII 样本句柄管理共享内存所有权。
+`ipc::framework` 是 `ITransport` 的底层实现，不向业务 Handler 暴露第三方类型。节点内一个 `fw::Node` 持有多个 `Service` 句柄；服务实例按 `ChannelMode` 创建 Push-Pull 的 `Publisher` / `Subscriber` 或 Pub-Sub 的 `BroadcastPublisher` / `BroadcastSubscriber`。共享内存样本由 `Chunk`（RAII 借用句柄）管理，处理结束后释放。
+
+业务侧实际接口（`src/common/transport/itransport.h`）：
 
 ```cpp
 class ITransport {
 public:
-    virtual SendResult Publish(const MessageKey&, PayloadView) = 0;
-    virtual RequestHandle Request(const MessageKey&, PayloadView, Deadline) = 0;
-    virtual void Cancel(const RequestHandle&) = 0;
-    virtual void StopAccepting() = 0;
-    virtual void Close() = 0;
+    // 纯虚
+    virtual bool Init(const protoconf::ServerItem& cfg) = 0;
+    virtual int Send(uint16_t cmd, UserId uid, uint32_t dst_server_id,
+                     const google::protobuf::Message&, int result, uint64_t request_id = 0) = 0;
+    virtual int SendToType(uint16_t cmd, UserId uid, uint32_t server_type,
+                           const google::protobuf::Message&, int result = 0, uint64_t request_id = 0) = 0;
+    virtual int Broadcast(uint16_t cmd, UserId uid, uint32_t server_type,
+                          const google::protobuf::Message&) = 0;
+    virtual int AsyncRequest(uint16_t cmd, UserId uid, uint32_t server_type,
+                             const google::protobuf::Message&, ReplyCallback cb) = 0;
+    virtual int OnPackage(const ipc::PackagePtr&) = 0;
+    virtual boost::asio::io_context& io_context() = 0;
+    virtual uint32_t server_id() const = 0;
+
+    // 默认虚（基类提供安全默认实现）
+    // SendRegister / SendRawToCM / SendToClient / AsyncRequestTracked / CancelRequest /
+    // QuiesceIngress / InFlightCount / OnHttpMsg / LocalCapability /
+    // ReplyToSender / PublishToType / BroadcastType
 };
 ```
 
-本机 Publish-Subscribe 适配流程：从 Publisher `loan` 固定布局样本 → 在共享内存样本中写入 `MessageEnvelope + payload` → `send` → Subscriber `receive` → 校验 envelope/schema → 将只读视图传入 Handler → 样本 RAII 句柄在处理结束后释放。Request-Response 使用 Client loan request/send 与 Server receive/respond，response 由 pending request map 按 request_id 完成。底层操作返回错误对象，adapter 转换为统一 `SendResult/TransportError`，包括 `NoService`、`NoSubscribers`、`LoanExhausted`、`QueueFull`、`IncompatibleSchema`、`DeadlineExceeded`、`PeerUnavailable` 和 `Stopped`。
+本机单播适配流程：`ShmTransport` 从 ring 取 `Chunk` → 解码 `PackageHead` 与 Protobuf body → 按 `request_id` 命中 pending 或 dispatch 到业务 io → `MessageHandler::OnMessage` → 样本 RAII 释放。广播流程由 `BroadcastPublisher` 发布到 `bcast_<domain_id>_<type>` Pub-Sub 段，无订阅者返回成功并丢弃。底层 `ErrorCode` 统一映射为 `TransportError`，不泄漏到业务层。
 
-Protobuf 仍是业务 schema 与网络序列化格式。共享内存 zero-copy payload 必须是标准布局、固定 ABI、无裸指针/进程私有地址、无跨进程不安全动态容器的类型。大型热点消息定义专用 `ShmPayload` POD 结构；Protobuf 解码可在 Handler 边界按需发生，因而“零拷贝”仅指 iceoryx2 发布/订阅数据面不做中间 Payload 复制，不宣称端到端序列化零拷贝。消息类型和 schema version 不匹配时拒绝端点连接或消息，不尝试盲目 reinterpret。
+Protobuf 仍是业务 schema 与网络序列化格式；跨机 envelope 保持 Protobuf wire schema，由 codec 在 SHM 与 TCP 之间转换，不要求远端共享内存 ABI 一致。共享内存 payload 池采用固定 slab 档位，不承诺端到端序列化零拷贝。端点兼容由 `QosConfig` 段头校验与 `ipc_backend` / `framework_epoch` / `domain_id` 能力协商共同保证，不兼容时拒绝投递，不尝试盲目 reinterpret。
 
 ### 10.6 性能约束与验收指标
 
-- 本机 IPC 不发生每消息 OS 堆分配；样本来自 iceoryx2 管理的预配置共享内存池。容量/大小档按实测消息分布配置，池耗尽返回可识别错误并计数。
-- 热路径只执行 loan、定长字段写入、发布/接收、边界校验与 Handler 调用；禁止同步日志和无界阻塞。
-- 本机 IPC 性能门槛：与同硬件当前 SHM 基线相比，吞吐不得下降超过 5%；P99 延迟不得恶化超过 10%；目标消息尺寸 128B/1KB/4KB 分别报告吞吐和 P50/P95/P99。首发验收目标为 100K msg/s/进程（128B，至少 1 publisher/1 subscriber），具体服务容量按负载测试结果配置。
-- 共享内存预算必须满足 `pool_size ≥ Σ(topic_capacity × max_sample_size × subscriber_retention)`，并额外预留 20% 运维余量；容器 tmpfs/共享内存上限不得小于配置总和。
-- 跨 Region TCP 单独设定时延与吞吐基线，不与本机 IPC SLO 混算。性能报告记录 CPU、上下文切换、丢弃/拒绝、loan 失败、队列积压、样本持有时间及恢复时间。
+- 本机 IPC 热路径只执行 ring 取 `Chunk`、定长字段写入、发布/接收、边界校验与 Handler 调用；禁止同步日志和无界阻塞。
+- 共享内存池按 **domain_id** 共享、ring 按 service 独立；预算必须满足 `pool_size ≥ Σ(ring_capacity × max_payload × 并发档位)` 并预留 20% 运维余量，"并发档位"定义为 ring 上同时在途 Chunk 数上限（保守取 `ring_capacity`）。容器 tmpfs/共享内存上限不得低于配置总和；4.6 给出了 server（512m）与 battle（256m）容器的具体可行参数组合，**framework 默认值不得直接用于生产**。
+- 本机 IPC 性能门槛分两层报告，避免基线定义歧义：
+  - **raw ring 微基准**：不含 Protobuf 序列化，仅测 descriptor ring + Chunk 借还；作为 framework 自身开销基线。
+  - **端到端基准**：包含同等序列化语义的 Protobuf 编解码，与"同硬件、同等序列化语义的 SHM 直投基线"比较，吞吐下降不超过 5%、P99 延迟恶化不超过 10%。
+  目标消息尺寸 128B/1KB/4KB 分别报告吞吐和 P50/P95/P99。首发验收目标为 100K msg/s/进程（128B，至少 1 publisher/1 subscriber），具体服务容量按负载测试结果配置。
+- 跨 DomainId TCP 单独设定时延与吞吐基线，不与本机 IPC SLO 混算。性能报告记录 CPU、上下文切换、丢弃/拒绝、池耗尽、队列积压、样本持有时间及恢复时间，并附六维链路指标与 `fw_io_thread_alive` 探活结果。
 
-上述值是开发验收阈值，不是未测量的现状声明。部署版本必须随版本化基准报告记录硬件、编译选项、iceoryx2 版本、配置和测量结果。
+上述值是开发验收阈值，不是未测量的现状声明。跨域送达为代码级成立，尚无端到端运行时集群验证；部署版本必须随版本化基准报告记录硬件、编译选项、framework 版本、配置和测量结果。
 
 ### 10.7 兼容性与版本治理
 
-1. iceoryx2 版本、C++ binding 版本、编译器 ABI 和目标平台写入依赖锁定文件；升级需重建全部节点并通过跨进程兼容测试。
-2. 共享内存消息使用独立 POD schema，含 `schema_id`、`schema_version`、`payload_size`、`request_id`、deadline 和 trace id。字段采用固定宽度整数，结构显式对齐并通过 `sizeof/alignof/offsetof` 静态断言。
-3. 同一个 iceoryx2 Service 的发布者和订阅者必须使用兼容的消息布局和 QoS。滚动升级时为不兼容 schema 使用新 service name/version；Router 以能力标签隔离版本，避免新旧进程共读同一布局。
-4. 业务 `ITransport` 接口提供稳定的发送、请求响应和客户端下行入口；本机通信由 iceoryx2 承载，节点升级采用停机、资源释放、再启动的顺序，避免不同 IPC 实现并行占用同一通信端点。
-5. 跨 Region envelope 保持 Protobuf wire schema；本机 POD 与 TCP Protobuf 由 codec 转换，不要求远端共享内存 ABI 一致。
+1. framework 版本、编译器 ABI 和目标平台写入依赖锁定文件；升级需重建全部节点并通过跨进程兼容测试。路由表 `layout_version` 与 SHM 段头 `RingQos` 版本参与布局兼容判断，不匹配即拒绝 attach 或重建段。
+2. 业务 envelope 使用 Protobuf wire schema；`request_id`、`deadline`、错误码与幂等键由协议字段承载。共享内存 payload 使用固定 slab 档位，不写入进程私有指针或动态容器。
+3. 同一 `svc_<server_id>` / `bcast_<domain_id>_<type>` 端点的收发两端必须兼容通道模式、`max_payload_bytes`、`ring_capacity` 下限与等待策略；不兼容返回 `kQosMismatch`。跨模式误配（一端 Push-Pull、一端 Pub-Sub）仍是已知缺口，不宣称已闭环。
+4. 链路级能力协商由 `RouterRegister` 上报 `ipc_backend` / `framework_epoch` / `domain_id`，经 CM 写入 SHM 路由表；`CMRouteResolverAdapter::CanSend()` 校验收发端一致，未知能力拒绝投递。滚动升级期间按能力标签隔离，避免新旧进程共读同一布局。
+5. 业务 `ITransport` 接口提供稳定的发送、请求响应和客户端下行入口；节点升级采用停机、资源释放、再启动的顺序，避免不同 IPC 实现并行占用同一通信端点。
 
 ### 10.8 部署说明
 
-每个容器显式配置 iceoryx2 runtime 根目录、共享内存/tmpfs 容量、文件权限、节点名、service 上限、最大 publisher/subscriber 数、队列深度和样本大小。所有需要通信的同机容器必须共享相同 IPC namespace 与配置一致的 iceoryx2 runtime 路径；Kubernetes 使用 host IPC 或经过验证的共享 IPC 部署方式，并设置 shm volume。跨主机不共享 SHM，必须使用 Router/TCP。部署探针分别映射 Liveness、Readiness 和 startup 状态；终止宽限期覆盖停止接收、drain、关闭 Service 和撤销注册。
+每个容器显式配置 domain_id（`EffectiveDomain` 默认等于 domain_id，跨容器部署必须显式覆盖）、共享内存/tmpfs 容量、文件权限、节点名、service 上限、ring 深度与 payload 档位。所有需要同域通信的容器必须共享相同 IPC namespace 与一致的 domain_id / 池参数；Kubernetes 使用经过验证的共享 IPC 部署方式并设置 shm volume。跨主机不共享 SHM，必须使用 Router/TCP。部署探针分别映射 Liveness、Readiness 和 startup 状态；终止宽限期覆盖停止接收、drain、关闭 Service 和撤销注册。
 
 
 

@@ -9,7 +9,7 @@
 - CMake 3.15+
 - C++17 编译器
 - Boost.Asio
-- iceoryx2 C++ binding（版本由依赖锁定文件固定）
+- 自研 `ipc::framework`（随仓库 `src/thirdparty/ipc/` 一同构建，内置 SHM 队列与 TCP 传输，无外部 binding 依赖）
 - Protobuf + gRPC（gRPC 仅用于跨语言接口预留；内部 RPC 走 SHM/TCP）
 - glog
 - hiredis + redis-plus-plus
@@ -58,7 +58,7 @@ bash scripts/local_ci.sh
 
 1. 在 build-server 容器内编译项目（`cmake --build build -- -j4`）
 2. 将产物安装到 `release/` 目录（`cmake --install build`）
-3. 校验必需二进制是否存在（`router` / `global` / `gateway` / `login` / `logic` / `dbagent` / `scenes`，共 7 个）
+3. 校验必需二进制是否存在（`router` / `global` / `gateway` / `login` / `logic` / `dbagent` / `scenes` / `battle` / `clustermanager` / `payment`，共 10 个）
 4. 基于 `release/` 构建 Docker 运行时镜像
 
 支持 `--host`（宿主机构建）、`--no-image`（跳过镜像打包）等选项。
@@ -95,11 +95,11 @@ bash docker-compose-up.sh
 2. MySQL（`container/db/mysql`）
 3. **etcd ×3**（etcd 发现后端）
 4. **ClusterManager**（CM 模式控制面；etcd 模式下仅保留）
-5. **Global**（`global`，全局协调 + 匹配/队列，region 3）
-6. Login（`login`，region 1）
-7. Server（`server`，region 2）
-8. Battle（`battle`，region 4）
-9. **Payment**（`payment`，region 6，订单 HTTP 回调）
+5. **Global**（`global`，全局协调 + 匹配/队列，domain 3）
+6. Login（`login`，domain 1）
+7. Server（`server`，domain 2）
+8. Battle（`battle`，domain 4）
+9. **Payment**（`payment`，domain 6，订单 HTTP 回调）
 10. HAProxy（`container/haproxy`）
 
 ### 3.2 停止全部服务（开发）
@@ -135,16 +135,16 @@ Shared DB（Redis → MySQL） → etcd → ClusterManager → Global → Login 
 | MySQL | `docker/container/db/mysql/docker-compose.yml` | — | 生产独立 MySQL |
 | etcd | `docker/container/etcd/docker-compose.yml` | — | **etcd ×3**（`container/etcd`，etcd 发现后端，挂 `nimbus-net`，端点 `etcd-0/1/2:2379`） |
 | ClusterManager | `docker/clustermanager/docker-compose.yml` | `start_clustermanager.sh` | CM ×4（CM 模式控制面；etcd 模式下仅保留） |
-| Global | `docker/global/docker-compose.yml` | `start_global.sh` | Global ×2 + Router ×2（region 3） |
-| Login | `docker/login/docker-compose.yml` | `start_login.sh` | Login ×2 + DBAgent ×2 + Router ×2（region 1） |
-| **Server** | `docker/server/docker-compose.yml` | `start_server.sh` | **DBAgent×2 + Gateway×2 + Scenes×2 + Logic×2 + Router ×2**（region 2）；开发内嵌 Redis/MySQL |
-| **Battle** | `docker/battle/docker-compose.yml` | `start_battle.sh` | **DBAgent×2 + Battle×2 + Router ×2**（region 4） |
-| **Payment** | `docker/payment/docker-compose.yml` | `start_payment.sh` | **Payment×2 + Router ×2**（region 6，宿主映射 `30061:16001`） |
+| Global | `docker/global/docker-compose.yml` | `start_global.sh` | Global ×2 + Router ×2（domain 3） |
+| Login | `docker/login/docker-compose.yml` | `start_login.sh` | Login ×2 + DBAgent ×2 + Router ×2（domain 1） |
+| **Server** | `docker/server/docker-compose.yml` | `start_server.sh` | **DBAgent×2 + Gateway×2 + Scenes×2 + Logic×2 + Router ×2**（domain 2）；开发内嵌 Redis/MySQL |
+| **Battle** | `docker/battle/docker-compose.yml` | `start_battle.sh` | **DBAgent×2 + Battle×2 + Router ×2**（domain 4） |
+| **Payment** | `docker/payment/docker-compose.yml` | `start_payment.sh` | **Payment×2 + Router ×2**（domain 6，宿主映射 `30061:16001`） |
 | HAProxy | `docker/container/haproxy/docker-compose.yml` | — | 客户端 TCP/HTTP 前置 |
 
 ### 3.5 Server 容器启动顺序约束
 
-`release/script/start_server.sh:14` 明确指出：**dbagent 必须最先启动**，避免 SHM Pool 竞争。启动顺序：
+`release/scripts/start_server.sh` 明确指出：**dbagent 必须最先启动**，避免同 domain 共享池竞争。启动顺序：
 
 ```text
 dbagent 0 & → sleep 0.5 → dbagent 1 & → sleep → gateway 0 & → gateway 1 & → scenes 0 & → scenes 1 & → logic 0 & → logic 1
@@ -172,7 +172,7 @@ HAProxy 默认暴露：
 
 ### 4.3 Server 容器端口（内部服务）
 
-`docker/server/docker-compose.yml` 挂到共享网络 `nimbus-net`（容器 DNS = 容器名），`topology.pbtxt` 声明该 region 内部服务端口（供跨容器经 Router 转发）：
+`docker/server/docker-compose.yml` 挂到共享网络 `nimbus-net`（容器 DNS = 容器名），`topology.pbtxt` 声明该 domain 内部服务端口（供跨容器经 Router 转发）：
 
 | 服务 | 容器内端口 | 说明 |
 |-----------|-----------|------|
@@ -198,9 +198,9 @@ Linux 宿主机若需要手动创建 SHM 文件，可使用 `ipcmk`（参考 `sc
 
 | 文件 | 用途 |
 |------|------|
-| `localconf.pbtxt` | 本地进程配置：本实例 `server_id`、`discovery.mode`（`etcd`/`cm`/空）、etcd endpoints/认证/TLS、日志目录、本 region CM 地址 |
-| `topology.pbtxt` | 全集群共享拓扑：各 region 服务（router / login / dbagent / gateway / logic / scenes / global / battle / payment）的 region/type/index/host/port |
-| `serverconf.pbtxt` | 本节点覆盖条目（`discovery.mode` 变更、本 region `127.0.0.1` 服务地址），ConfigManage 合并时覆盖 topology 远程条目 |
+| `localconf.pbtxt` | 本地进程配置：本实例 `server_id`、`discovery.mode`（`etcd`/`cm`/空）、etcd endpoints/认证/TLS、日志目录、本 domain CM 地址 |
+| `topology.pbtxt` | 全集群共享拓扑：各 domain 服务（router / login / dbagent / gateway / logic / scenes / global / battle / payment）的 domain/type/instance_id/host/port |
+| `serverconf.pbtxt` | 本节点覆盖条目（`discovery.mode` 变更、本 domain `127.0.0.1` 服务地址），ConfigManage 合并时覆盖 topology 远程条目 |
 
 生产各业务容器以 `-v ../../config/<svc>:/data/NimbusCluster/release/config/<svc>` 挂载本容器配置目录。
 
@@ -225,7 +225,7 @@ discovery_cfg {
 }
 ```
 
-`discovery.mode=etcd` 时业务实例经 `EtcdRegistrar` 自注册（LeaseGrant → PutIfAbsent → LeaseKeepAliveLoop，宕机 lease 过期自动摘除），Router 经 `EtcdRouteInformer` 维护 SHM 路由表；`cm`/空时业务连接 CM 注册，Router 经 `RouterObserver` 更新。实例注册 key 编码为 `<watch_prefix><region>/<server_type>/<index>`。
+`discovery.mode=etcd` 时业务实例经 `EtcdRegistrar` 自注册（LeaseGrant → PutIfAbsent → LeaseKeepAliveLoop，宕机 lease 过期自动摘除），Router 经 `EtcdRouteInformer` 维护 SHM 路由表；`cm`/空时业务连接 CM 注册，Router 经 `RouterObserver` 更新。实例注册 key 编码为 `<watch_prefix><domain>/<server_type>/<instance_id>`。
 
 ### 6.2 OAuth 配置说明
 
