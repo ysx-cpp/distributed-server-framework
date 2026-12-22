@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1000" viewBox="0 0 1440 1000" role="img" aria-labelledby="title desc">
+  <title id="title">NimbusCluster 架构</title>
+  <desc id="desc">服务器域和战斗域使用本地共享内存，Router 通过 TCP 跨域转发并根据 etcd 实例视图发布路由。</desc>
+  <defs>
+    <marker id="shm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#2dd4bf"/></marker>
+    <marker id="tcp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#60a5fa"/></marker>
+    <marker id="control" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#fbbf24"/></marker>
+    <marker id="entry" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#a6b8cd"/></marker>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #e5edf7; }
+      .muted { fill: #a6b8cd; font-size: 19px; }
+      .small { font-size: 16px; fill: #a6b8cd; }
+      .label { font-size: 23px; font-weight: 700; }
+      .card { fill: #1b3048; stroke: #49617a; stroke-width: 1.5; }
+      .domain { fill: #111f32; stroke: #38536c; stroke-width: 2; }
+      .local { fill: none; stroke: #2dd4bf; stroke-width: 3; }
+      .discovery { fill: none; stroke: #fbbf24; stroke-width: 2.5; stroke-dasharray: 8 7; }
+    </style>
+  </defs>
+  <rect width="1440" height="1000" fill="#0b1524"/>
+  <rect x="64" y="48" width="7" height="71" rx="3" fill="#2dd4bf"/>
+  <text x="91" y="80" font-size="38" font-weight="700">NimbusCluster</text>
+  <text x="92" y="111" class="muted">分布式游戏服务器架构</text>
+  <rect class="card" x="68" y="160" width="380" height="88" rx="14"/>
+  <text x="92" y="194" class="label">客户端入口</text>
+  <text x="92" y="224" class="muted">TCP / WebSocket 经 HAProxy</text>
+  <rect x="520" y="160" width="400" height="88" rx="14" fill="#352c19" stroke="#a77b26" stroke-width="1.5"/>
+  <text x="544" y="194" class="label">etcd</text>
+  <text x="544" y="224" class="muted">实例注册与状态视图</text>
+  <text x="992" y="194" class="label">服务域</text>
+  <text x="992" y="224" class="muted">示意分组</text>
+  <rect class="domain" x="68" y="300" width="620" height="430" rx="20"/>
+  <rect class="domain" x="752" y="300" width="620" height="430" rx="20"/>
+  <path d="M720 248V275H34V638H225" class="discovery" marker-end="url(#control)"/>
+  <path d="M720 275H1406V638H1215" class="discovery" marker-end="url(#control)"/>
+  <path d="M68 204H52V417H90" fill="none" stroke="#a6b8cd" stroke-width="2.5" marker-end="url(#entry)"/>
+  <text x="92" y="340" class="label">域 A · Server</text>
+  <text x="776" y="340" class="label">域 B · Battle</text>
+  <g>
+    <rect class="card" x="90" y="370" width="180" height="94" rx="12"/>
+    <text x="180" y="410" class="label" text-anchor="middle">Gateway</text>
+    <text x="180" y="440" class="small" text-anchor="middle">连接管理</text>
+    <rect class="card" x="288" y="370" width="180" height="94" rx="12"/>
+    <text x="378" y="410" class="label" text-anchor="middle">Logic</text>
+    <text x="378" y="440" class="small" text-anchor="middle">玩家逻辑</text>
+    <rect class="card" x="486" y="370" width="180" height="94" rx="12"/>
+    <text x="576" y="410" class="label" text-anchor="middle">Scenes</text>
+    <text x="576" y="440" class="small" text-anchor="middle">场景状态</text>
+    <path d="M180 464V533M378 464V533M576 464V533M180 533H576M370 533V594" class="local"/>
+    <rect x="237" y="506" width="282" height="37" rx="9" fill="#123d3c"/>
+    <text x="378" y="531" font-size="18" font-weight="700" fill="#5eead4" text-anchor="middle">域内共享内存 IPC</text>
+    <rect class="card" x="225" y="594" width="290" height="88" rx="12"/>
+    <text x="370" y="630" class="label" text-anchor="middle">Router A</text>
+    <text x="370" y="657" class="small" text-anchor="middle">路由与转发</text>
+  </g>
+  <g>
+    <rect class="card" x="782" y="370" width="264" height="94" rx="12"/>
+    <text x="914" y="410" class="label" text-anchor="middle">Battle</text>
+    <text x="914" y="440" class="small" text-anchor="middle">战斗实例</text>
+    <rect class="card" x="1078" y="370" width="264" height="94" rx="12"/>
+    <text x="1210" y="410" class="label" text-anchor="middle">DBAgent</text>
+    <text x="1210" y="440" class="small" text-anchor="middle">数据库访问</text>
+    <path d="M914 464V533M1210 464V533M914 533H1210M1070 533V594" class="local"/>
+    <rect x="929" y="506" width="282" height="37" rx="9" fill="#123d3c"/>
+    <text x="1070" y="531" font-size="18" font-weight="700" fill="#5eead4" text-anchor="middle">域内共享内存 IPC</text>
+    <rect class="card" x="925" y="594" width="290" height="88" rx="12"/>
+    <text x="1070" y="630" class="label" text-anchor="middle">Router B</text>
+    <text x="1070" y="657" class="small" text-anchor="middle">路由与转发</text>
+  </g>
+  <path d="M515 638H925" stroke="#60a5fa" stroke-width="4" fill="none" marker-start="url(#tcp)" marker-end="url(#tcp)"/>
+  <rect x="621" y="596" width="198" height="31" rx="8" fill="#183456"/>
+  <text x="720" y="618" font-size="17" font-weight="700" fill="#93c5fd" text-anchor="middle">跨域 TCP</text>
+  <text x="68" y="781" class="label">数据服务</text>
+  <rect class="card" x="68" y="801" width="620" height="82" rx="12"/>
+  <text x="94" y="834" class="label">Redis</text>
+  <text x="94" y="862" class="muted">会话与热数据</text>
+  <rect class="card" x="752" y="801" width="620" height="82" rx="12"/>
+  <text x="778" y="834" class="label">MySQL</text>
+  <text x="778" y="862" class="muted">经 DBAgent 持久化</text>
+  <path d="M68 940H108" class="local"/>
+  <text x="120" y="946" class="small">共享内存</text>
+  <path d="M332 940H372" stroke="#60a5fa" stroke-width="4"/>
+  <text x="384" y="946" class="small">TCP 转发</text>
+  <path d="M608 940H648" class="discovery"/>
+  <text x="660" y="946" class="small">服务发现视图</text>
+  <text x="1372" y="946" class="small" text-anchor="end">图中省略其他服务</text>
+</svg>
