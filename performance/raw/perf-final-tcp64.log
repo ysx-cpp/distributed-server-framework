@@ -1,0 +1,12 @@
+[tcp_65507_r1] tput=4,482 msg/s p50=132.5us p99=365.7us sent=270001 recv=268927 err=0 corrupt=0 cpu/msg=225.2551us
+[tcp_65507_r2] tput=4,490 msg/s p50=120.4us p99=313.5us sent=270001 recv=269389 err=0 corrupt=0 cpu/msg=215.5667us
+[tcp_65507_r3] tput=4,487 msg/s p50=127.8us p99=349.3us sent=270001 recv=269247 err=0 corrupt=0 cpu/msg=221.5344us
+[tcp_65507_r4] tput=4,480 msg/s p50=183.4us p99=663.1us sent=270001 recv=268807 err=0 corrupt=0 cpu/msg=262.1683us
+[tcp_65507_r5] tput=4,489 msg/s p50=181.6us p99=485.5us sent=270001 recv=269364 err=0 corrupt=0 cpu/msg=252.8405us
+[tcp_65507_r6] tput=4,493 msg/s p50=181.4us p99=392.1us sent=270001 recv=269607 err=0 corrupt=0 cpu/msg=246.5747us
+[tcp_65507_r7] tput=4,489 msg/s p50=183.9us p99=518.8us sent=270001 recv=269343 err=0 corrupt=0 cpu/msg=250.4925us
+[tcp_65507_r8] tput=4,458 msg/s p50=196.2us p99=2211.2us sent=270001 recv=267454 err=0 corrupt=0 cpu/msg=265.8996us
+[tcp_65507_r9] tput=4,480 msg/s p50=187.1us p99=1116.9us sent=270001 recv=268807 err=0 corrupt=0 cpu/msg=255.6664us
+[tcp_65507_r10] tput=4,486 msg/s p50=150.8us p99=514.0us sent=270001 recv=269133 err=0 corrupt=0 cpu/msg=239.081us
+SUMMARY {"mode": "tcp", "size": 65507, "processes": 2, "reps": 10, "warmup_s": 10.0, "duration_s": 60.0, "rate_cap": 4500.0, "throughput_median": 4486.5, "throughput_min": 4457.56, "throughput_max": 4493.43, "p50_median_us": 181.5, "p99_median_us": 499.75, "p999_median_us": 2677.15, "cpu_us_per_msg_median": 248.5336, "total_loss": 9932, "total_send_errors": 0, "total_corrupt": 0}
+DONE csv=build/validation/perf-final/summary.csv
