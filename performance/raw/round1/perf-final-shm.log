@@ -1,0 +1,45 @@
+[shm_128_r1] tput=972,912 msg/s p50=212.6us p99=794.8us sent=58374720 recv=58374720 err=0 corrupt=0 cpu/msg=2.0634us
+[shm_128_r2] tput=1,013,523 msg/s p50=183.9us p99=723.6us sent=60811394 recv=60811394 err=0 corrupt=0 cpu/msg=2.0009us
+[shm_128_r3] tput=1,055,243 msg/s p50=166.8us p99=616.6us sent=63314611 recv=63314611 err=0 corrupt=0 cpu/msg=1.9506us
+[shm_128_r4] tput=1,030,132 msg/s p50=196.2us p99=667.1us sent=61807935 recv=61807935 err=0 corrupt=0 cpu/msg=1.9838us
+[shm_128_r5] tput=1,090,685 msg/s p50=127.5us p99=626.8us sent=65441104 recv=65441104 err=0 corrupt=0 cpu/msg=1.8908us
+[shm_128_r6] tput=1,062,882 msg/s p50=155.9us p99=652.5us sent=63772918 recv=63772918 err=0 corrupt=0 cpu/msg=1.9286us
+[shm_128_r7] tput=1,047,096 msg/s p50=165.1us p99=631.3us sent=62825766 recv=62825766 err=0 corrupt=0 cpu/msg=1.9602us
+[shm_128_r8] tput=1,030,602 msg/s p50=210.2us p99=649.1us sent=61836131 recv=61836131 err=0 corrupt=0 cpu/msg=1.9889us
+[shm_128_r9] tput=1,085,000 msg/s p50=101.6us p99=608.8us sent=65100018 recv=65100018 err=0 corrupt=0 cpu/msg=1.9057us
+[shm_128_r10] tput=1,208,033 msg/s p50=30.0us p99=425.7us sent=72482006 recv=72482006 err=0 corrupt=0 cpu/msg=1.7468us
+[shm_256_r1] tput=1,084,626 msg/s p50=160.3us p99=638.6us sent=65077545 recv=65077545 err=0 corrupt=0 cpu/msg=1.9084us
+[shm_256_r2] tput=1,041,110 msg/s p50=204.5us p99=634.9us sent=62466571 recv=62466571 err=0 corrupt=0 cpu/msg=1.9675us
+[shm_256_r3] tput=1,044,781 msg/s p50=160.8us p99=691.5us sent=62686857 recv=62686857 err=0 corrupt=0 cpu/msg=1.9651us
+[shm_256_r4] tput=955,874 msg/s p50=171.5us p99=1009.6us sent=57352444 recv=57352444 err=0 corrupt=0 cpu/msg=2.0985us
+[shm_256_r5] tput=1,035,364 msg/s p50=109.1us p99=791.0us sent=62121850 recv=62121850 err=0 corrupt=0 cpu/msg=1.9725us
+[shm_256_r6] tput=1,159,690 msg/s p50=48.7us p99=534.9us sent=69581411 recv=69581411 err=0 corrupt=0 cpu/msg=1.8056us
+[shm_256_r7] tput=1,161,139 msg/s p50=59.2us p99=519.9us sent=69668362 recv=69668362 err=0 corrupt=0 cpu/msg=1.8051us
+[shm_256_r8] tput=1,160,767 msg/s p50=48.8us p99=556.8us sent=69646007 recv=69646007 err=0 corrupt=0 cpu/msg=1.8019us
+[shm_256_r9] tput=979,716 msg/s p50=204.2us p99=827.0us sent=58782948 recv=58782948 err=0 corrupt=0 cpu/msg=2.0727us
+[shm_256_r10] tput=1,008,916 msg/s p50=204.2us p99=721.3us sent=60534987 recv=60534987 err=0 corrupt=0 cpu/msg=2.0229us
+[shm_4096_r1] tput=1,047,978 msg/s p50=215.0us p99=756.8us sent=62878664 recv=62878664 err=0 corrupt=0 cpu/msg=1.9494us
+[shm_4096_r2] tput=954,917 msg/s p50=286.9us p99=870.0us sent=57295021 recv=57295021 err=0 corrupt=0 cpu/msg=2.123us
+[shm_4096_r3] tput=977,105 msg/s p50=233.1us p99=875.6us sent=58626301 recv=58626301 err=0 corrupt=0 cpu/msg=2.073us
+[shm_4096_r4] tput=1,000,765 msg/s p50=235.3us p99=902.8us sent=60045923 recv=60045923 err=0 corrupt=0 cpu/msg=2.0364us
+[shm_4096_r5] tput=999,451 msg/s p50=203.0us p99=893.3us sent=59967592 recv=59967592 err=0 corrupt=0 cpu/msg=2.0398us
+[shm_4096_r6] tput=1,030,173 msg/s p50=230.5us p99=743.2us sent=61810392 recv=61810392 err=0 corrupt=0 cpu/msg=1.9951us
+[shm_4096_r7] tput=971,461 msg/s p50=286.4us p99=835.3us sent=58287665 recv=58287665 err=0 corrupt=0 cpu/msg=2.0834us
+[shm_4096_r8] tput=1,040,312 msg/s p50=195.5us p99=808.6us sent=62418719 recv=62418719 err=0 corrupt=0 cpu/msg=1.9725us
+[shm_4096_r9] tput=978,958 msg/s p50=299.9us p99=836.8us sent=58737461 recv=58737461 err=0 corrupt=0 cpu/msg=2.0736us
+[shm_4096_r10] tput=941,129 msg/s p50=413.3us p99=884.4us sent=56467764 recv=56467764 err=0 corrupt=0 cpu/msg=2.118us
+[shm_65536_r1] tput=893,218 msg/s p50=378.7us p99=985.5us sent=53593074 recv=53593074 err=0 corrupt=0 cpu/msg=2.2269us
+[shm_65536_r2] tput=936,584 msg/s p50=251.7us p99=990.3us sent=56195058 recv=56195058 err=0 corrupt=0 cpu/msg=2.1568us
+[shm_65536_r3] tput=936,959 msg/s p50=236.9us p99=1010.4us sent=56217515 recv=56217515 err=0 corrupt=0 cpu/msg=2.1592us
+[shm_65536_r4] tput=926,739 msg/s p50=240.0us p99=994.9us sent=55604319 recv=55604319 err=0 corrupt=0 cpu/msg=2.1772us
+[shm_65536_r5] tput=1,020,669 msg/s p50=296.6us p99=840.5us sent=61240164 recv=61240164 err=0 corrupt=0 cpu/msg=2.1217us
+[shm_65536_r6] tput=1,021,126 msg/s p50=261.6us p99=829.6us sent=61267550 recv=61267550 err=0 corrupt=0 cpu/msg=2.0409us
+[shm_65536_r7] tput=930,450 msg/s p50=259.4us p99=991.7us sent=55826973 recv=55826973 err=0 corrupt=0 cpu/msg=2.1599us
+[shm_65536_r8] tput=984,255 msg/s p50=277.1us p99=821.0us sent=59055296 recv=59055296 err=0 corrupt=0 cpu/msg=2.0792us
+[shm_65536_r9] tput=1,108,216 msg/s p50=216.8us p99=623.1us sent=66492963 recv=66492963 err=0 corrupt=0 cpu/msg=1.8821us
+[shm_65536_r10] tput=1,151,921 msg/s p50=239.3us p99=591.0us sent=69115288 recv=69115288 err=0 corrupt=0 cpu/msg=1.8241us
+SUMMARY {"mode": "shm", "size": 128, "processes": 2, "reps": 10, "warmup_s": 10.0, "duration_s": 60.0, "rate_cap": 0.0, "throughput_median": 1051169.79, "throughput_min": 972911.99, "throughput_max": 1208033.42, "p50_median_us": 165.95, "p99_median_us": 640.2, "p999_median_us": 945.65, "cpu_us_per_msg_median": 1.9554, "total_loss": 0, "total_send_errors": 0, "total_corrupt": 0}
+SUMMARY {"mode": "shm", "size": 256, "processes": 2, "reps": 10, "warmup_s": 10.0, "duration_s": 60.0, "rate_cap": 0.0, "throughput_median": 1042945.23, "throughput_min": 955874.05, "throughput_max": 1161139.37, "p50_median_us": 160.55, "p99_median_us": 665.05, "p999_median_us": 1091.9, "cpu_us_per_msg_median": 1.9663, "total_loss": 0, "total_send_errors": 0, "total_corrupt": 0}
+SUMMARY {"mode": "shm", "size": 4096, "processes": 2, "reps": 10, "warmup_s": 10.0, "duration_s": 60.0, "rate_cap": 0.0, "throughput_median": 989204.23, "throughput_min": 941129.4, "throughput_max": 1047977.73, "p50_median_us": 234.2, "p99_median_us": 853.4, "p999_median_us": 1613.85, "cpu_us_per_msg_median": 2.0564, "total_loss": 0, "total_send_errors": 0, "total_corrupt": 0}
+SUMMARY {"mode": "shm", "size": 65536, "processes": 2, "reps": 10, "warmup_s": 10.0, "duration_s": 60.0, "rate_cap": 0.0, "throughput_median": 960606.56, "throughput_min": 893217.86, "throughput_max": 1151921.46, "p50_median_us": 255.55, "p99_median_us": 913.0, "p999_median_us": 1714.45, "cpu_us_per_msg_median": 2.1393, "total_loss": 0, "total_send_errors": 0, "total_corrupt": 0}
+DONE csv=build/validation/perf-final/summary.csv

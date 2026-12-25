@@ -1,0 +1,45 @@
+[tcp_128_r1] tput=15,898 msg/s p50=104.0us p99=2048.6us sent=953885 recv=953869 err=0 corrupt=0 cpu/msg=96.2324us
+[tcp_128_r2] tput=16,848 msg/s p50=96.6us p99=2174.6us sent=1010917 recv=1010906 err=0 corrupt=0 cpu/msg=90.7924us
+[tcp_128_r3] tput=17,254 msg/s p50=93.1us p99=340.3us sent=1035229 recv=1035212 err=0 corrupt=0 cpu/msg=88.4593us
+[tcp_128_r4] tput=16,831 msg/s p50=96.2us p99=3059.2us sent=1009864 recv=1009851 err=0 corrupt=0 cpu/msg=90.8017us
+[tcp_128_r5] tput=20,232 msg/s p50=68.8us p99=1849.9us sent=1213934 recv=1213919 err=0 corrupt=0 cpu/msg=75.4117us
+[tcp_128_r6] tput=18,426 msg/s p50=84.3us p99=401.3us sent=1105590 recv=1105575 err=0 corrupt=0 cpu/msg=82.5924us
+[tcp_128_r7] tput=16,995 msg/s p50=95.1us p99=419.3us sent=1019703 recv=1019689 err=0 corrupt=0 cpu/msg=89.9747us
+[tcp_128_r8] tput=17,150 msg/s p50=93.7us p99=730.6us sent=1029018 recv=1029001 err=0 corrupt=0 cpu/msg=89.0784us
+[tcp_128_r9] tput=21,497 msg/s p50=63.4us p99=376.0us sent=1289821 recv=1289802 err=0 corrupt=0 cpu/msg=70.748us
+[tcp_128_r10] tput=30,098 msg/s p50=45.0us p99=199.1us sent=1805888 recv=1805869 err=0 corrupt=0 cpu/msg=50.17us
+[tcp_256_r1] tput=17,756 msg/s p50=92.4us p99=8632.4us sent=1065391 recv=1065374 err=0 corrupt=0 cpu/msg=85.1414us
+[tcp_256_r2] tput=17,156 msg/s p50=96.8us p99=8818.3us sent=1029357 recv=1029342 err=0 corrupt=0 cpu/msg=88.4082us
+[tcp_256_r3] tput=16,404 msg/s p50=108.0us p99=9599.3us sent=984261 recv=984247 err=0 corrupt=0 cpu/msg=91.775us
+[tcp_256_r4] tput=15,828 msg/s p50=112.2us p99=11000.0us sent=949713 recv=949700 err=0 corrupt=0 cpu/msg=95.6133us
+[tcp_256_r5] tput=20,075 msg/s p50=78.0us p99=8037.8us sent=1204516 recv=1204498 err=0 corrupt=0 cpu/msg=75.0616us
+[tcp_256_r6] tput=26,426 msg/s p50=51.2us p99=5081.5us sent=1585549 recv=1585534 err=0 corrupt=0 cpu/msg=57.068us
+[tcp_256_r7] tput=26,791 msg/s p50=51.0us p99=5366.8us sent=1607480 recv=1607464 err=0 corrupt=0 cpu/msg=56.2625us
+[tcp_256_r8] tput=25,808 msg/s p50=52.4us p99=5885.9us sent=1548505 recv=1548493 err=0 corrupt=0 cpu/msg=58.5107us
+[tcp_256_r9] tput=16,558 msg/s p50=101.5us p99=11000.0us sent=993489 recv=993479 err=0 corrupt=0 cpu/msg=91.2675us
+[tcp_256_r10] tput=15,991 msg/s p50=106.4us p99=9608.3us sent=959466 recv=959452 err=0 corrupt=0 cpu/msg=95.2528us
+[tcp_4096_r1] tput=22,937 msg/s p50=337.5us p99=1285.4us sent=1376262 recv=1376246 err=0 corrupt=0 cpu/msg=57.036us
+[tcp_4096_r2] tput=17,247 msg/s p50=466.9us p99=1383.8us sent=1034848 recv=1034828 err=0 corrupt=0 cpu/msg=76.4661us
+[tcp_4096_r3] tput=17,257 msg/s p50=472.6us p99=1282.8us sent=1035412 recv=1035391 err=0 corrupt=0 cpu/msg=76.4343us
+[tcp_4096_r4] tput=17,312 msg/s p50=473.7us p99=1239.2us sent=1038735 recv=1038719 err=0 corrupt=0 cpu/msg=76.1261us
+[tcp_4096_r5] tput=17,903 msg/s p50=455.7us p99=1267.8us sent=1074182 recv=1074165 err=0 corrupt=0 cpu/msg=73.6851us
+[tcp_4096_r6] tput=19,005 msg/s p50=414.8us p99=1284.5us sent=1140306 recv=1140288 err=0 corrupt=0 cpu/msg=69.4932us
+[tcp_4096_r7] tput=17,954 msg/s p50=441.5us p99=1351.1us sent=1077248 recv=1077226 err=0 corrupt=0 cpu/msg=73.6286us
+[tcp_4096_r8] tput=19,422 msg/s p50=409.1us p99=1253.7us sent=1165330 recv=1165312 err=0 corrupt=0 cpu/msg=68.1355us
+[tcp_4096_r9] tput=18,655 msg/s p50=425.0us p99=1319.8us sent=1119329 recv=1119312 err=0 corrupt=0 cpu/msg=70.7729us
+[tcp_4096_r10] tput=18,418 msg/s p50=429.7us p99=1340.5us sent=1105121 recv=1105101 err=0 corrupt=0 cpu/msg=71.7758us
+[tcp_65507_r1] tput=5,591 msg/s p50=212.4us p99=6203.8us sent=360000 recv=335469 err=0 corrupt=0 cpu/msg=276.9835us
+[tcp_65507_r2] tput=5,724 msg/s p50=203.8us p99=5369.2us sent=360001 recv=343443 err=0 corrupt=0 cpu/msg=273.6336us
+[tcp_65507_r3] tput=5,922 msg/s p50=199.4us p99=3063.8us sent=360001 recv=355345 err=0 corrupt=0 cpu/msg=266.3378us
+[tcp_65507_r4] tput=5,917 msg/s p50=205.4us p99=2860.4us sent=360001 recv=355042 err=0 corrupt=0 cpu/msg=266.6694us
+[tcp_65507_r5] tput=5,897 msg/s p50=189.4us p99=3332.7us sent=360001 recv=353814 err=0 corrupt=0 cpu/msg=277.2569us
+[tcp_65507_r6] tput=5,808 msg/s p50=183.1us p99=4882.1us sent=360001 recv=348493 err=0 corrupt=0 cpu/msg=252.8825us
+[tcp_65507_r7] tput=5,766 msg/s p50=193.0us p99=5256.9us sent=360001 recv=345978 err=0 corrupt=0 cpu/msg=256.3131us
+[tcp_65507_r8] tput=5,927 msg/s p50=200.8us p99=2449.2us sent=360001 recv=355624 err=0 corrupt=0 cpu/msg=256.5759us
+[tcp_65507_r9] tput=5,954 msg/s p50=159.4us p99=1568.4us sent=360001 recv=357242 err=0 corrupt=0 cpu/msg=226.7802us
+[tcp_65507_r10] tput=5,976 msg/s p50=156.0us p99=887.7us sent=360001 recv=358553 err=0 corrupt=0 cpu/msg=218.5948us
+SUMMARY {"mode": "tcp", "size": 128, "processes": 2, "reps": 10, "warmup_s": 10.0, "duration_s": 60.0, "rate_cap": 0.0, "throughput_median": 17201.75, "throughput_min": 15897.8, "throughput_max": 30097.81, "p50_median_us": 93.4, "p99_median_us": 574.95, "p999_median_us": 20000.0, "cpu_us_per_msg_median": 88.7689, "total_loss": 156, "total_send_errors": 0, "total_corrupt": 0}
+SUMMARY {"mode": "tcp", "size": 256, "processes": 2, "reps": 10, "warmup_s": 10.0, "duration_s": 60.0, "rate_cap": 0.0, "throughput_median": 17455.94, "throughput_min": 15828.32, "throughput_max": 26791.06, "p50_median_us": 94.6, "p99_median_us": 8725.35, "p999_median_us": 15000.0, "cpu_us_per_msg_median": 86.7748, "total_loss": 144, "total_send_errors": 0, "total_corrupt": 0}
+SUMMARY {"mode": "tcp", "size": 4096, "processes": 2, "reps": 10, "warmup_s": 10.0, "duration_s": 60.0, "rate_cap": 0.0, "throughput_median": 18186.05, "throughput_min": 17247.11, "throughput_max": 22937.42, "p50_median_us": 435.6, "p99_median_us": 1284.95, "p999_median_us": 2111.4, "cpu_us_per_msg_median": 72.7022, "total_loss": 185, "total_send_errors": 0, "total_corrupt": 0}
+SUMMARY {"mode": "tcp", "size": 65507, "processes": 2, "reps": 10, "warmup_s": 10.0, "duration_s": 60.0, "rate_cap": 6000.0, "throughput_median": 5907.11, "throughput_min": 5591.14, "throughput_max": 5975.88, "p50_median_us": 196.2, "p99_median_us": 3198.25, "p999_median_us": 7599.1, "cpu_us_per_msg_median": 261.4569, "total_loss": 91006, "total_send_errors": 0, "total_corrupt": 0}
+DONE csv=build/validation/perf-final/summary.csv
